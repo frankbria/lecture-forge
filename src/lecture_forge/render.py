@@ -1,17 +1,22 @@
-"""Render scripts to MP3: split, synthesize with ElevenLabs (cached per piece), join, tag."""
+"""Render scripts to MP3: synthesize with ElevenLabs, cut the audio into paragraphs (each
+cached), join them in PCM and encode the episode once, tagged."""
 
+import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
-import tempfile
 import time
+from array import array
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from itertools import pairwise
+from operator import mul
 from pathlib import Path
 
 import httpx
@@ -37,15 +42,18 @@ CHAR_LIMITS = {  # characters per request (ElevenLabs model docs)
 NO_STITCHING = {"eleven_v3"}  # rejects previous_request_ids
 MAX_PREVIOUS = 3  # ElevenLabs accepts at most 3 previous_request_ids
 ID_TTL_S = 2 * 3600  # request ids can be stitched to for 2 hours
-SEED = 1729  # one fixed seed for every piece: steadier delivery across joins
-OUTPUT_FORMAT = "mp3_44100_128"
+SEED = 1729  # one fixed seed for every request: steadier delivery across joins
+PIECE_FORMAT = "mp3_44100_128"  # the per-piece cache before paragraphs; still read
+RATE = 44100  # paragraphs are cut, cached and joined as 16-bit mono PCM at this rate
+FRAME = RATE // 100  # 10 ms: the step silence is measured in, and each fade's length
+SILENT = (32768 * 10 ** (-50 / 20)) ** 2  # a frame's mean square below -50 dBFS
+PAUSE = 0.2  # s each side of a break with no measured neighbour (eleven_v3: 0.15-0.4)
 MEASURED = ("chars_sent", "credits_used")  # render.json: what a model's renders cost
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
             *(f"LPT{i}" for i in range(1, 10))}  # fmt: skip
 
-TTS = Callable[
-    [str, list[str]], tuple[bytes, str]
-]  # (text, previous ids) -> (mp3, request id)
+# (text, previous ids) -> (audio, ElevenLabs' character alignment, request id)
+TTS = Callable[[str, list[str]], tuple[bytes, dict, str]]
 
 
 class RenderError(Exception):
@@ -56,7 +64,7 @@ class RenderError(Exception):
 class Rendered:
     path: Path
     billed: int  # characters sent to ElevenLabs this run
-    reused: int  # pieces taken from the cache instead of paid for again
+    reused: int  # cached files (paragraphs, older pieces) used instead of paid for
     skipped: bool  # already rendered from this exact script, voice and model
     credits: int | None = None  # the plan balance's drop over this render, if any
 
@@ -91,13 +99,24 @@ def _split_long(paragraph: str, limit: int) -> list[str]:
     return _pack(units, limit, " ")
 
 
-def split_text(text: str, limit: int) -> list[str]:
-    """Pieces of at most `limit` characters, cut at paragraph breaks wherever possible."""
+def _paragraphs(text: str) -> list[str]:
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
     if not paragraphs:
         raise RenderError("the script is empty")
+    return paragraphs
+
+
+def paragraphs(text: str, limit: int) -> list[str]:
+    """The script's paragraphs, each cut as `split_text` cuts it if over the limit: what
+    is cached on its own, and what an edit pays for again."""
+    return [u for p in _paragraphs(text) for u in ([p] if len(p) <= limit else _split_long(p, limit))]  # fmt: skip
+
+
+def split_text(text: str, limit: int) -> list[str]:
+    """Pieces of at most `limit` characters, cut at paragraph breaks wherever possible: how
+    episodes were cached before paragraphs were, so those caches are still found."""
     pieces, run = [], []
-    for p in paragraphs:
+    for p in _paragraphs(text):
         if len(p) <= limit:
             run.append(p)
             continue
@@ -132,15 +151,16 @@ def _album_path(settings: Settings, plan: dict) -> Path:
     return base / safe_filename(plan["title"])
 
 
-def _keyed(settings: Settings, pieces: list[str]) -> list[tuple[str, str]]:
-    """(text, cache key) per piece: anything that changes a piece's audio changes its key.
+def _keyed(settings: Settings, pieces: list[str], fmt: str) -> list[tuple[str, str]]:
+    """(text, cache key) per piece or paragraph: anything that changes its audio changes
+    its key.
 
-    A stitched piece is spoken in continuity with the pieces before it, so their keys are
-    part of its own: editing piece 1 re-renders the stitched pieces that follow it."""
+    A stitched one is spoken in continuity with those before it, so their keys are part of
+    its own: an edit re-renders every stitched one after it."""
     out: list[tuple[str, str]] = []
     stitch = settings.model_id not in NO_STITCHING
     for text in pieces:
-        ident = [settings.model_id, settings.voice_id, SEED, OUTPUT_FORMAT, text]
+        ident = [settings.model_id, settings.voice_id, SEED, fmt, text]
         if stitch:  # (unstitched keys stay as they were, so existing caches still hit)
             ident.append([k for _, k in out[-MAX_PREVIOUS:]])
         out.append((text, hashlib.sha256(json.dumps(ident).encode()).hexdigest()[:20]))
@@ -165,12 +185,14 @@ def elevenlabs_tts(
         client = ElevenLabs(api_key=settings.require("elevenlabs_api_key"), timeout=300)
 
         def convert(**kw):
-            with client.text_to_speech.with_raw_response.convert(**kw) as resp:
-                return b"".join(resp.data), resp._response.headers.get("request-id", "")
+            resp = client.text_to_speech.with_raw_response.convert_with_timestamps(**kw)
+            data, rid = resp.data, resp._response.headers.get("request-id", "")
+            alignment = data.alignment.model_dump() if data.alignment else {}
+            return base64.b64decode(data.audio_base_64), alignment, rid
 
-    def tts(text: str, previous_ids: list[str]) -> tuple[bytes, str]:
+    def tts(text: str, previous_ids: list[str]) -> tuple[bytes, dict, str]:
         kw = {"voice_id": voice, "model_id": settings.model_id, "text": text,
-              "output_format": OUTPUT_FORMAT, "seed": SEED}  # fmt: skip
+              "output_format": settings.output_format, "seed": SEED}  # fmt: skip
         if previous_ids:
             kw["previous_request_ids"] = previous_ids
         for attempt in range(attempts):
@@ -352,30 +374,86 @@ def credit_rate(series_dir: Path, model: str) -> float | None:
     return credits / chars if chars > 0 else None
 
 
+@dataclass(frozen=True)
+class _Part:
+    """Consecutive paragraphs of an episode, in order: one cached file (a paragraph's
+    FLAC, or an older piece's MP3) or, with no file yet, one request to ElevenLabs."""
+
+    units: range  # the paragraphs' numbers, from 0
+    file: Path | None
+
+
+def _layout(settings: Settings, script: str, audio: Path, n: int, on_progress: OnProgress):  # fmt: skip
+    """(paragraphs as (text, key), parts, ranges whose cached file is there but bad).
+
+    An older piece still cached and playable is used as it is, so an episode rendered
+    before paragraphs were cached pays nothing to rebuild. Else each paragraph is its
+    FLAC, or waits for a request: consecutive waiting ones share requests of up to the
+    model's limit, and a repeat of one waiting earlier waits for that one's audio."""
+    limit = char_limit(settings.model_id)
+    units = _keyed(settings, paragraphs(script, limit), settings.output_format)
+    texts = [t for t, _ in units]
+    parts: list[_Part] = []
+    bad: list[range] = []
+    asked: set[str] = set()
+
+    def ok(path: Path, span: range) -> bool:
+        check = Progress("check", span.start + 1, len(units), episode=n)
+        cached = path.suffix == ".mp3" or _sidecar(path) is not None
+        good = cached and _playable(path, partial(on_progress, check))
+        if path.exists() and not good:
+            bad.append(span)
+        return good
+
+    i = 0
+    for piece, key in _keyed(settings, split_text(script, limit), PIECE_FORMAT):
+        j = i + 1  # a piece is consecutive paragraphs (or one cut out of a long one)
+        while j < len(texts) and "\n\n".join(texts[i:j]) != piece:
+            j += 1
+        if ok(audio / f"{key}.mp3", range(i, j)):
+            parts.append(_Part(range(i, j), audio / f"{key}.mp3"))
+            i = j
+            continue
+        for k in range(i, j):
+            flac, one = audio / f"{units[k][1]}.flac", range(k, k + 1)
+            if units[k][1] in asked or ok(flac, one):
+                parts.append(_Part(one, flac))
+                continue
+            asked.add(units[k][1])
+            last = parts[-1] if parts else None
+            if last and last.file is None and len("\n\n".join(texts[last.units.start : k + 1])) <= limit:  # fmt: skip
+                parts[-1] = _Part(range(last.units.start, k + 1), None)
+            else:
+                parts.append(_Part(one, None))
+        i = j
+    return units, parts, bad
+
+
+def _request(texts: list[str], part: _Part) -> str:
+    return "\n\n".join(texts[k] for k in part.units)
+
+
 def cost(
     plan: dict, ep: dict, series_dir: Path, settings: Settings,
     *, force: bool = False, on_progress: OnProgress = ignore,
 ) -> int:  # fmt: skip
     """Characters this episode would send to ElevenLabs now: 0 if it is already rendered
-    (and not forced), else only the pieces not yet cached. Each cached piece it has to
+    (and not forced), else only the paragraphs not yet cached. Each cached file it has to
     decode is reported first, as a "check" event."""
     # None: a preview rebuilds nothing, and render_episode says so when it does.
     script, _, _, _, up_to_date = _target(plan, ep, series_dir, settings, on_progress=None)  # fmt: skip
     if up_to_date and not force:
         return 0
-    audio = episode_dir(series_dir, ep["n"]) / "audio"
-    pieces = _keyed(settings, split_text(script, char_limit(settings.model_id)))
-    chars = 0
-    for k, (text, key) in enumerate(pieces, 1):
-        mp3 = audio / f"{key}.mp3"
-        check = Progress("check", k, len(pieces), episode=ep["n"])
-        if _playable(mp3, partial(on_progress, check)):
-            continue
-        if mp3.exists():  # said here, before the yes: render_episode replaces it
-            bad = f"episode {ep['n']}: cached piece {k} of {len(pieces)} isn't playable audio"
-            tell(on_progress, f"{bad}; rendering pays for it again ({len(text):,} characters)", ep["n"])  # fmt: skip
-        chars += len(text)
-    return chars
+    audio, n = episode_dir(series_dir, ep["n"]) / "audio", ep["n"]
+    units, parts, bad = _layout(settings, script, audio, n, on_progress)
+    texts = [t for t, _ in units]
+    asked = {k for p in parts if p.file is None for k in p.units}
+    for span in bad:  # said here, before the yes: render_episode replaces them
+        chars = sum(len(texts[k]) for k in span if k in asked)
+        which = f"paragraph {span.start + 1}" if len(span) == 1 else f"paragraphs {span.start + 1}-{span.stop}"  # fmt: skip
+        if chars:
+            tell(on_progress, f"episode {n}: cached audio of {which} of {len(units)} isn't playable; rendering pays for it again ({chars:,} characters)", n)  # fmt: skip
+    return sum(len(_request(texts, p)) for p in parts if p.file is None)
 
 
 def require_ffmpeg() -> None:
@@ -393,10 +471,11 @@ _passed: set[tuple[str, int, int]] = set()
 
 
 def _playable(mp3: Path, before_decode: Callable[[], None] = lambda: None) -> bool:
-    """Whether the file is there and ffmpeg decodes all of it as MP3 audio. A pass is
-    remembered while the file keeps its size and modification time, so a render decodes a
-    cached piece once, not in the preview and again when it reuses it. `before_decode` is
-    called when a decode (about a second for five minutes of audio) is about to run.
+    """Whether the file is there and ffmpeg decodes all of it as audio of its kind (by its
+    suffix: .flac a cached paragraph, else an MP3). A pass is remembered while the file
+    keeps its size and modification time, so a render decodes a cached file once, not in
+    the preview and again when it reuses it. `before_decode` is called when a decode
+    (about a second for five minutes of audio) is about to run.
 
     An error page saved as audio, or a file damaged on disk, fails to decode: ffmpeg logs
     an error, and exits 0 all the same when the damage is past the start of the file (seen
@@ -413,9 +492,10 @@ def _playable(mp3: Path, before_decode: Callable[[], None] = lambda: None) -> bo
         return True
     before_decode()
     # -nostdin: or ffmpeg takes the keys typed ahead of a front end's question.
-    # -f mp3: other audio decodes too, and the join copies MP3 frames only.
+    # -f: or other audio, an error page saved as it, decodes too. FLAC frames carry a CRC.
+    kind = "flac" if mp3.suffix == ".flac" else "mp3"
     proc = subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "level+warning", "-f", "mp3",
+        ["ffmpeg", "-nostdin", "-loglevel", "level+warning", "-f", kind,
          "-i", str(mp3.resolve()), "-f", "null", "-"], capture_output=True, check=False,
     )  # fmt: skip
     bad = (b"[error]", b"do not match")  # "filesize and duration do not match"
@@ -497,27 +577,199 @@ def preflight(
     return Preflight(rows, total, rate, round(total * (rate or 1.0)), left)
 
 
+# --- paragraphs in PCM ------------------------------------------------------------------------
+# Cut in decoded PCM at the middle of the silence around each paragraph break, never in
+# MP3 frames: a frame-copied cut lost 12-93 ms at each seam in the paid test of #20.
+
+
+def _sidecar(flac: Path) -> dict | None:
+    """What is kept beside a cached paragraph: its lead and tail pauses (s), the id of the
+    request it came from, and the FLAC's size. None if missing, unreadable, or the FLAC
+    isn't that size (cut short, or replaced): the paragraph isn't cached."""
+    try:
+        meta = json.loads(flac.with_suffix(".json").read_text(encoding="utf-8"))
+        pauses = all(type(v) in (int, float) and 0 <= v <= 60 for v in (meta["lead"], meta["tail"]))  # fmt: skip
+        return meta if pauses and meta["bytes"] == flac.stat().st_size else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _pause(flac: Path, edge: str) -> float:
+    meta = _sidecar(flac)
+    return meta[edge] if meta else PAUSE
+
+
+def _request_id(file: Path) -> str:
+    """The id of the request a cached file came from, "" once ElevenLabs no longer stitches to it."""
+    meta = file.with_suffix(".rid" if file.suffix == ".mp3" else ".json")
+    try:
+        if time.time() - meta.stat().st_mtime >= ID_TTL_S:
+            return ""
+        text = meta.read_text(encoding="utf-8")
+        return text.strip() if file.suffix == ".mp3" else json.loads(text)["request_id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def _decode(audio: bytes, fmt: str) -> array | None:
+    """ElevenLabs' audio as PCM samples, or None if it doesn't decode."""
+    kind, rate = fmt.split("_")[:2]
+    src = ["-f", "s16le", "-ar", rate, "-ac", "1"] if kind == "pcm" else ["-f", "mp3"]
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "level+warning", *src, "-i", "pipe:0",
+         "-f", "s16le", "-ar", str(RATE), "-ac", "1", "pipe:1"],
+        input=audio, capture_output=True, check=False,
+    )  # fmt: skip
+    if proc.returncode != 0 or b"[error]" in proc.stderr or not proc.stdout:
+        return None
+    pcm = array("h")
+    pcm.frombytes(proc.stdout)
+    return pcm
+
+
+def _levels(pcm: array) -> list[float]:
+    """Mean square of each 10 ms frame."""
+    frames = (pcm[i : i + FRAME] for i in range(0, len(pcm), FRAME))
+    return [sum(map(mul, f, f)) / len(f) for f in frames]
+
+
+def _cut(levels: list[float], a: int, b: int) -> int | None:
+    """The frame at the middle of the longest silence that overlaps frames a..b, or None."""
+    best, i = None, a
+    while i <= b:
+        if levels[i] >= SILENT:
+            i += 1
+            continue
+        s, e = i, i + 1
+        while s > 0 and levels[s - 1] < SILENT:
+            s -= 1
+        while e < len(levels) and levels[e] < SILENT:
+            e += 1
+        if best is None or e - s > best[1] - best[0]:
+            best = (s, e)
+        i = e
+    return None if best is None else (best[0] + best[1]) // 2
+
+
+def _fade(pcm: array) -> None:
+    n = min(FRAME, len(pcm) // 2)
+    for i in range(n):
+        pcm[i] = pcm[i] * i // n
+        pcm[-1 - i] = pcm[-1 - i] * i // n
+
+
+def _silence(samples: int) -> array:
+    return array("h", bytes(2 * max(0, samples)))
+
+
+def _shape(pcm, levels, fa, fb, lead_to, tail_to) -> tuple[array, float, float]:  # fmt: skip
+    """One paragraph's audio, frames fa to fb: the silence it starts and ends with is
+    measured, and set to lead_to/tail_to seconds where given (trimmed, or padded with
+    digital silence); each edge is faded. Returns (audio, lead, tail), pauses in seconds."""
+    start, end = fa * FRAME, min(fb * FRAME, len(pcm))
+    a, b = fa, fb
+    while a < fb and levels[a] < SILENT:
+        a += 1
+    while b > a and levels[b - 1] < SILENT:
+        b -= 1
+    voice, after = min(a * FRAME, end), min(b * FRAME, end)  # where speech starts, ends
+    after = max(voice, after)
+    lead = voice - start if lead_to is None else round(lead_to * RATE)
+    tail = end - after if tail_to is None else round(tail_to * RATE)
+    body = pcm[max(start, voice - lead) : min(end, after + tail)]
+    _fade(body)
+    out = _silence(lead - (voice - start)) + body + _silence(tail - (end - after))
+    return out, lead / RATE, tail / RATE
+
+
+def _split(pcm: array, alignment: dict, texts: list[str], lead: float, tail: float):
+    """One request's audio cut into its paragraphs, as (audio, lead, tail) each.
+
+    ElevenLabs' character times find each break's window (from the end of one paragraph to
+    the start of the next), and the cut is at the middle of the silence measured there:
+    the times alone were up to 0.5 s off the real pause. The request's own ends can't be
+    trusted (a 0.02 s lead, a sound cut off at the end), so the end is cut in the silence
+    after the last word, and the first paragraph's lead and the last's tail are set to
+    `lead` and `tail`: the pauses of their neighbours in the episode.
+
+    None, and nothing to cache, when the alignment doesn't spell the text as sent (spaces
+    aside), or a paragraph would come out without a sound: cut by a guess, a paragraph
+    could hold its neighbour's words, and be reused as it is on every render after."""
+    chars = alignment.get("characters") or []
+    starts = alignment.get("character_start_times_seconds") or []
+    ends = alignment.get("character_end_times_seconds") or []
+    marks = [k for k, c in enumerate(chars) if not c.isspace()]  # spaces may differ
+    sizes = [sum(not c.isspace() for c in t) for t in texts]
+    spelled = "".join(c for t in texts for c in t if not c.isspace())
+    if not marks or len(starts) != len(chars) or len(ends) != len(chars) or "".join(chars[k] for k in marks) != spelled:  # fmt: skip
+        return None
+    if not all(type(t) in (int, float) and math.isfinite(t) for t in (*starts, *ends)):
+        return None
+    levels = _levels(pcm)
+    last = len(levels) - 1
+
+    def frame(t: float) -> int:
+        return min(max(0, int(t * RATE) // FRAME), last)
+
+    cuts, done = [0], 0
+    for size in sizes[:-1]:
+        done += size
+        a, b = frame(ends[marks[done - 1]]), frame(starts[marks[done]])
+        a, b = min(a, b), max(a, b)
+        at = _cut(levels, a, b)
+        if at is None:  # no silence there: the quietest frame
+            at = min(range(a, b + 1), key=levels.__getitem__)
+        cuts.append(max(at, cuts[-1] + 1))
+    at = _cut(levels, frame(ends[marks[-1]]), last)
+    cuts.append(max(len(levels) if at is None else at, cuts[-1] + 1))
+    # under 30 ms of sound: no word, or one the 10 ms fades would all but erase
+    if any(sum(v >= SILENT for v in levels[fa:fb]) < 3 for fa, fb in pairwise(cuts)):
+        return None
+    return [
+        _shape(pcm, levels, fa, fb, lead if k == 0 else None, tail if k == len(texts) - 1 else None)
+        for k, (fa, fb) in enumerate(pairwise(cuts))
+    ]  # fmt: skip
+
+
+def _store(flac: Path, pcm: array, lead: float, tail: float, request_id: str) -> None:
+    """Cache one paragraph losslessly, with its pauses beside it; a FLAC is only there
+    once it and its pauses are fully on disk."""
+    part = flac.with_suffix(".part")
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "s16le", "-ar", str(RATE),
+         "-ac", "1", "-i", "pipe:0", "-f", "flac", str(part)],
+        input=pcm.tobytes(), capture_output=True, check=False,
+    )  # fmt: skip
+    if (
+        proc.returncode != 0
+    ):  # a .part left behind is never read, and overwritten next time
+        raise RenderError(f"ffmpeg failed: {proc.stderr.decode(errors='replace').strip()[-500:]}")  # fmt: skip
+    with open(part, "rb+") as f:  # or a power cut can cache a paragraph cut short
+        os.fsync(f.fileno())
+    meta = {"lead": round(lead, 3), "tail": round(tail, 3), "request_id": request_id,
+            "bytes": part.stat().st_size}  # fmt: skip
+    save(flac.with_suffix(".json"), json.dumps(meta))
+    os.replace(part, flac)
+
+
 def _join(files: list[Path], out: Path, tags: dict[str, str]) -> None:
-    """Concatenate the pieces and tag them; publish atomically so Dropbox never syncs a half file."""
+    """Decode the files, join them in PCM, encode the episode once and tag it; publish
+    atomically so Dropbox never syncs a half file."""
     tmp = out.with_name(f".{out.name}.part")
     try:
-        with tempfile.TemporaryDirectory() as td:
-            listing = Path(td) / "pieces.txt"
-            quoted = (str(f.resolve()).replace("'", "'\\''") for f in files)
-            listing.write_text(
-                "".join(f"file '{q}'\n" for q in quoted), encoding="utf-8"
-            )
-            # -xerror: without it a corrupt piece after a good one exits 0 with a truncated file.
-            cmd = ["ffmpeg", "-loglevel", "error", "-xerror", "-y", "-f", "concat", "-safe", "0",
-                   "-i", str(listing), "-c", "copy", "-map_metadata", "-1", "-id3v2_version", "3"]  # fmt: skip
-            for k, v in tags.items():
-                cmd += ["-metadata", f"{k}={v}"]
-            proc = subprocess.run(
-                [*cmd, "-f", "mp3", str(tmp)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error", "-xerror", "-y"]
+        for f in files:
+            cmd += ["-i", str(f.resolve())]
+        graph = "".join(f"[{i}:a]" for i in range(len(files)))
+        # -xerror: without it a corrupt file after a good one exits 0 with a truncated file.
+        cmd += ["-filter_complex", f"{graph}concat=n={len(files)}:v=0:a=1[a]", "-map", "[a]",
+                "-ar", str(RATE), "-ac", "1", "-c:a", "libmp3lame", "-b:a", "128k",
+                "-map_metadata", "-1", "-id3v2_version", "3"]  # fmt: skip
+        for k, v in tags.items():
+            cmd += ["-metadata", f"{k}={v}"]
+        proc = subprocess.run(
+            [*cmd, "-f", "mp3", str(tmp)], capture_output=True, text=True, check=False
+        )
         if proc.returncode != 0:
             raise RenderError(f"ffmpeg failed: {proc.stderr.strip()[-500:]}")
         # Or a power cut can keep the rename and lose the audio. rb+: Windows flushes
@@ -549,48 +801,49 @@ def render_episode(
     # Folders only now, after the skip check: a cost preview or a skip creates nothing.
     out.parent.parent.mkdir(exist_ok=True)  # the output dir; its parent was checked
     out.parent.mkdir(exist_ok=True)
-    d = episode_dir(series_dir, ep["n"])
+    n = ep["n"]
+    d = episode_dir(series_dir, n)
     marker = d / "render.json"
     audio_dir = d / "audio"
     audio_dir.mkdir(exist_ok=True)
     stitch = settings.model_id not in NO_STITCHING
     files, ids, billed, reused, before = [], [], 0, 0, None
-    pieces = _keyed(settings, split_text(script, char_limit(settings.model_id)))
+    units, parts, _ = _layout(settings, script, audio_dir, n, on_progress)
+    texts = [t for t, _ in units]
+    flac = [audio_dir / f"{key}.flac" for _, key in units]
     try:
-        for k, (text, key) in enumerate(pieces, 1):
-            mp3, rid = audio_dir / f"{key}.mp3", audio_dir / f"{key}.rid"
-            check = Progress("check", k, len(pieces), episode=ep["n"])
-            # checked once: the event and the work agree
-            cached = _playable(mp3, partial(on_progress, check))
-            note = "reused" if cached else "synthesizing"
-            on_progress(Progress("piece", k, len(pieces), note, episode=ep["n"]))
-            if cached:
+        for k, part in enumerate(parts, 1):
+            note = "reused" if part.file else "synthesizing"
+            on_progress(Progress("piece", k, len(parts), note, episode=n))
+            if part.file:
                 reused += 1
-            else:
-                if balance and not billed:  # just before the first piece paid for
-                    before = balance()
-                context = [i for i in ids[-MAX_PREVIOUS:] if i] if stitch else []
-                audio, request_id = tts(text, context)
-                billed += len(text)  # paid for, even if caching it fails below
-                part = mp3.with_suffix(".part")
-                with open(part, "wb") as f:
-                    f.write(audio)
-                    f.flush()
-                    os.fsync(f.fileno())  # or a power cut can cache a piece cut short
-                if not _playable(part):  # e.g. an error page: never cached
-                    part.unlink()
-                    raise RenderError(
-                        f"episode {ep['n']}: what ElevenLabs sent for piece {k} of "
-                        f"{len(pieces)} isn't playable audio. It wasn't cached, so "
-                        "rendering again pays for that piece again"
-                    )
-                save(rid, request_id)
-                os.replace(part, mp3)  # a piece is cached only once it is fully on disk
-            fresh = rid.exists() and time.time() - rid.stat().st_mtime < ID_TTL_S
-            # "": skipped when the next pieces are stitched
-            ids.append(rid.read_text(encoding="utf-8").strip() if fresh else "")
-            files.append(mp3)
-    finally:  # also after a failed piece or Ctrl-C: the pieces before it were paid for
+                files.append(part.file)
+                ids.append(_request_id(part.file) if stitch else "")
+                continue
+            if balance and not billed:  # just before the first request paid for
+                before = balance()
+            # the 3 most recent requests before this one; "" (expired) is skipped
+            context = list(dict.fromkeys(i for i in reversed(ids) if i))[:MAX_PREVIOUS][::-1]  # fmt: skip
+            text = _request(texts, part)
+            audio, alignment, request_id = tts(text, context if stitch else [])
+            billed += len(text)  # paid for, even if caching it fails below
+            first, stop = part.units.start, part.units.stop
+            lead = _pause(flac[first - 1], "tail") if first else PAUSE
+            tail = _pause(flac[stop], "lead") if stop < len(units) else PAUSE
+            pcm = _decode(audio, settings.output_format)
+            cut = pcm and _split(pcm, alignment, texts[first:stop], lead, tail)
+            if not cut:  # e.g. an error page, or no timings: never cached
+                raise RenderError(
+                    f"episode {n}: what ElevenLabs sent for piece {k} of {len(parts)} "
+                    "isn't playable audio, or its timings don't match its text. It "
+                    "wasn't cached, so "
+                    "rendering again pays for that piece again"
+                )
+            for i, (samples, lead_s, tail_s) in zip(part.units, cut):
+                _store(flac[i], samples, lead_s, tail_s, request_id)
+                files.append(flac[i])
+            ids.append(request_id)
+    finally:  # also after a failed request or Ctrl-C: the requests before it were paid for
         after = balance() if balance and billed else None
         # Counts can lag, or be topped up mid-render: only a drop is a cost.
         credits = before - after if before is not None and after is not None else 0

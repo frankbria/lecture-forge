@@ -1,7 +1,7 @@
 import pytest
 import yaml
 from test_plan import episode, plan_json
-from test_render import FakeTTS, beep  # noqa: F401  (beep is a fixture)
+from test_render import FakeTTS
 from test_source import toc_pdf
 from test_write import TEMPLATE, critique_reply, draft_reply
 
@@ -12,7 +12,7 @@ from lecture_forge.plan import RULES
 
 
 @pytest.fixture
-def project(tmp_path, monkeypatch, beep):  # noqa: F811
+def project(tmp_path, monkeypatch):
     """A notes file, a style guide, fake LLM and ElevenLabs, and no terminal."""
     guide = tmp_path / "guide.md"
     guide.write_text(f"## Part 1\nS\n## Part 2\nC\n## Part 3\n```\n{TEMPLATE}\n```\n")
@@ -37,7 +37,7 @@ def project(tmp_path, monkeypatch, beep):  # noqa: F811
         return critique_reply() if "SCRIPT TO REVIEW" in user else draft_reply()
 
     monkeypatch.setitem(providers.PROVIDERS, "anthropic", fake_llm)
-    tts = FakeTTS(beep)
+    tts = FakeTTS()
     monkeypatch.setattr(r, "elevenlabs_tts", lambda s, **kw: tts)
     monkeypatch.setattr(r, "characters_left", lambda s: 100_000)
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
