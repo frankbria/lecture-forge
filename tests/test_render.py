@@ -1965,6 +1965,9 @@ def test_an_alignment_cuts_despite_its_spaces_and_never_by_a_guess(change):
         assert cut is None
     times = {**alignment, "character_end_times_seconds": alignment["character_end_times_seconds"][:-3]}  # fmt: skip
     assert r._split(pcm, times, texts, 0.2, 0.2) is None  # times missing: no KeyError
+    for t in (None, "1.0", float("nan"), float("inf")):
+        times = {**alignment, "character_start_times_seconds": [t, *alignment["character_start_times_seconds"][1:]]}  # fmt: skip
+        assert r._split(pcm, times, texts, 0.2, 0.2) is None  # no TypeError either
 
 
 def test_a_paragraph_without_a_sound_is_never_cached():
@@ -1973,6 +1976,13 @@ def test_a_paragraph_without_a_sound_is_never_cached():
     squeezed = {**alignment, "character_start_times_seconds": [0.0] * len(alignment["characters"]),
                 "character_end_times_seconds": [0.0] * len(alignment["characters"])}  # fmt: skip
     assert r._split(pcm, squeezed, texts, 0.2, 0.2) is None
+    assert r._split(pcm, alignment, texts, 0.2, 0.2)  # as spoken: cut
+    at, n = int((0.02 + TONE + GAP) * r.RATE), int(TONE * r.RATE)  # the middle tone
+    pcm[at : at + n] = array("h", bytes(2 * n))
+    pcm[at + n // 2 : at + n // 2 + r.FRAME] = array(
+        "h", [9000] * r.FRAME
+    )  # 10 ms left
+    assert r._split(pcm, alignment, texts, 0.2, 0.2) is None
 
 
 @pytest.mark.parametrize("bad", [-0.1, float("nan"), float("inf"), "0.2", None])

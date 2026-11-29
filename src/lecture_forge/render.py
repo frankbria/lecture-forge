@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -702,6 +703,8 @@ def _split(pcm: array, alignment: dict, texts: list[str], lead: float, tail: flo
     spelled = "".join(c for t in texts for c in t if not c.isspace())
     if not marks or len(starts) != len(chars) or len(ends) != len(chars) or "".join(chars[k] for k in marks) != spelled:  # fmt: skip
         return None
+    if not all(type(t) in (int, float) and math.isfinite(t) for t in (*starts, *ends)):
+        return None
     levels = _levels(pcm)
     last = len(levels) - 1
 
@@ -719,7 +722,8 @@ def _split(pcm: array, alignment: dict, texts: list[str], lead: float, tail: flo
         cuts.append(max(at, cuts[-1] + 1))
     at = _cut(levels, frame(ends[marks[-1]]), last)
     cuts.append(max(len(levels) if at is None else at, cuts[-1] + 1))
-    if any(max(levels[fa:fb], default=0) < SILENT for fa, fb in pairwise(cuts)):
+    # under 30 ms of sound: no word, or one the 10 ms fades would all but erase
+    if any(sum(v >= SILENT for v in levels[fa:fb]) < 3 for fa, fb in pairwise(cuts)):
         return None
     return [
         _shape(pcm, levels, fa, fb, lead if k == 0 else None, tail if k == len(texts) - 1 else None)
