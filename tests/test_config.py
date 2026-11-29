@@ -14,6 +14,7 @@ KEYS = [
     "LECTURE_FORGE_LLM_MODEL",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
+    "ELEVENLABS_OUTPUT_FORMAT",
 ]
 
 
@@ -49,6 +50,17 @@ def test_unknown_provider_is_rejected(tmp_path):
     env.write_text("LECTURE_FORGE_PROVIDER=gemini\n")
     with pytest.raises(ConfigError, match="gemini"):
         load_settings(env)
+
+
+def test_output_format_is_mp3_unless_set_and_must_be_one_render_decodes(tmp_path):
+    env = tmp_path / ".env"
+    assert load_settings(env).output_format == "mp3_44100_128"
+    env.write_text("ELEVENLABS_OUTPUT_FORMAT=pcm_44100\n")
+    assert load_settings(env).output_format == "pcm_44100"
+    for bad in ("opus_48000_64", "pcm", "mp3_44100"):
+        env.write_text(f"ELEVENLABS_OUTPUT_FORMAT={bad}\n")
+        with pytest.raises(ConfigError, match=bad):
+            load_settings(env)
 
 
 def test_api_keys_never_appear_in_repr(tmp_path):
