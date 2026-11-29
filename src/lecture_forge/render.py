@@ -587,7 +587,7 @@ def _sidecar(flac: Path) -> dict | None:
     isn't that size (cut short, or replaced): the paragraph isn't cached."""
     try:
         meta = json.loads(flac.with_suffix(".json").read_text(encoding="utf-8"))
-        pauses = all(type(meta[k]) in (int, float) for k in ("lead", "tail"))
+        pauses = all(type(v) in (int, float) and 0 <= v <= 60 for v in (meta["lead"], meta["tail"]))  # fmt: skip
         return meta if pauses and meta["bytes"] == flac.stat().st_size else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -689,14 +689,19 @@ def _split(pcm: array, alignment: dict, texts: list[str], lead: float, tail: flo
     the times alone were up to 0.5 s off the real pause. The request's own ends can't be
     trusted (a 0.02 s lead, a sound cut off at the end), so the end is cut in the silence
     after the last word, and the first paragraph's lead and the last's tail are set to
-    `lead` and `tail`: the pauses of their neighbours in the episode."""
+    `lead` and `tail`: the pauses of their neighbours in the episode.
+
+    None, and nothing to cache, when the alignment doesn't spell the text as sent (spaces
+    aside), or a paragraph would come out without a sound: cut by a guess, a paragraph
+    could hold its neighbour's words, and be reused as it is on every render after."""
     chars = alignment.get("characters") or []
+    starts = alignment.get("character_start_times_seconds") or []
+    ends = alignment.get("character_end_times_seconds") or []
     marks = [k for k, c in enumerate(chars) if not c.isspace()]  # spaces may differ
     sizes = [sum(not c.isspace() for c in t) for t in texts]
-    if not marks or not sum(sizes):
+    spelled = "".join(c for t in texts for c in t if not c.isspace())
+    if not marks or len(starts) != len(chars) or len(ends) != len(chars) or "".join(chars[k] for k in marks) != spelled:  # fmt: skip
         return None
-    scale = len(marks) / sum(sizes)  # 1 when the alignment spells the text as sent
-    starts, ends = alignment["character_start_times_seconds"], alignment["character_end_times_seconds"]  # fmt: skip
     levels = _levels(pcm)
     last = len(levels) - 1
 
@@ -706,15 +711,16 @@ def _split(pcm: array, alignment: dict, texts: list[str], lead: float, tail: flo
     cuts, done = [0], 0
     for size in sizes[:-1]:
         done += size
-        k = min(round(done * scale), len(marks) - 1)
-        a, b = frame(ends[marks[max(0, k - 1)]]), frame(starts[marks[k]])
+        a, b = frame(ends[marks[done - 1]]), frame(starts[marks[done]])
         a, b = min(a, b), max(a, b)
         at = _cut(levels, a, b)
         if at is None:  # no silence there: the quietest frame
             at = min(range(a, b + 1), key=levels.__getitem__)
         cuts.append(max(at, cuts[-1] + 1))
     at = _cut(levels, frame(ends[marks[-1]]), last)
-    cuts.append(len(levels) if at is None else max(at, cuts[-1] + 1))
+    cuts.append(max(len(levels) if at is None else at, cuts[-1] + 1))
+    if any(max(levels[fa:fb], default=0) < SILENT for fa, fb in pairwise(cuts)):
+        return None
     return [
         _shape(pcm, levels, fa, fb, lead if k == 0 else None, tail if k == len(texts) - 1 else None)
         for k, (fa, fb) in enumerate(pairwise(cuts))
@@ -825,7 +831,8 @@ def render_episode(
             if not cut:  # e.g. an error page, or no timings: never cached
                 raise RenderError(
                     f"episode {n}: what ElevenLabs sent for piece {k} of {len(parts)} "
-                    "isn't playable audio with its timings. It wasn't cached, so "
+                    "isn't playable audio, or its timings don't match its text. It "
+                    "wasn't cached, so "
                     "rendering again pays for that piece again"
                 )
             for i, (samples, lead_s, tail_s) in zip(part.units, cut):

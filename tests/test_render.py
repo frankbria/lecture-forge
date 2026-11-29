@@ -1949,7 +1949,7 @@ def test_an_episode_cached_in_pieces_before_paragraphs_rebuilds_for_nothing(
 
 
 @pytest.mark.parametrize("change", ["spaces", "fewer characters"])
-def test_an_alignment_that_spells_the_text_differently_still_cuts_at_the_breaks(change):
+def test_an_alignment_cuts_despite_its_spaces_and_never_by_a_guess(change):
     texts = ["First paragraph here.", "Second one here.", "Third."]
     pcm, alignment = speak(texts)
     chars = alignment["characters"]
@@ -1959,7 +1959,32 @@ def test_an_alignment_that_spells_the_text_differently_still_cuts_at_the_breaks(
         keep = [i for i, c in enumerate(chars) if i not in (2, 3, 4)]
     aligned = {k: [v[i] for i in keep] for k, v in alignment.items()}
     cut = r._split(pcm, aligned, texts, 0.2, 0.2)
-    assert [round(t, 2) for _, _, t in cut[:2]] == [GAP / 2, GAP / 2]
+    if change == "spaces":
+        assert [round(t, 2) for _, _, t in cut[:2]] == [GAP / 2, GAP / 2]
+    else:  # a cut by proportion could put a neighbour's words in a cached paragraph
+        assert cut is None
+    times = {**alignment, "character_end_times_seconds": alignment["character_end_times_seconds"][:-3]}  # fmt: skip
+    assert r._split(pcm, times, texts, 0.2, 0.2) is None  # times missing: no KeyError
+
+
+def test_a_paragraph_without_a_sound_is_never_cached():
+    texts = ["One.", "Two.", "Three."]
+    pcm, alignment = speak(texts)
+    squeezed = {**alignment, "character_start_times_seconds": [0.0] * len(alignment["characters"]),
+                "character_end_times_seconds": [0.0] * len(alignment["characters"])}  # fmt: skip
+    assert r._split(pcm, squeezed, texts, 0.2, 0.2) is None
+
+
+@pytest.mark.parametrize("bad", [-0.1, float("nan"), float("inf"), "0.2", None])
+def test_a_sidecar_with_impossible_pauses_is_not_a_cached_paragraph(tmp_path, bad):
+    flac = tmp_path / "p.flac"
+    flac.write_bytes(b"x")
+    meta = {"lead": 0.2, "tail": bad, "request_id": "", "bytes": 1}
+    flac.with_suffix(".json").write_text(json.dumps(meta))
+    assert r._sidecar(flac) is None
+    meta["tail"] = 0.15
+    flac.with_suffix(".json").write_text(json.dumps(meta))
+    assert r._sidecar(flac) == meta
 
 
 def test_a_response_without_timings_is_never_cached(series, tmp_path):
@@ -1968,7 +1993,7 @@ def test_a_response_without_timings_is_never_cached(series, tmp_path):
             audio, _, rid = super().__call__(text, previous_ids)
             return audio, {}, rid
 
-    with pytest.raises(RenderError, match="piece 1 of 2 isn't playable audio with its timings"):  # fmt: skip
+    with pytest.raises(RenderError, match="piece 1 of 2 isn't playable audio, or its timings don't match"):  # fmt: skip
         run(series, tmp_path, NoTimings())
     assert not list((episode_dir(series, 1) / "audio").iterdir())
 
