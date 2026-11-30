@@ -51,3 +51,9 @@ Run commands from the project folder (the repo): `.env`, `series/` and the defau
 
 1. `cp .env.example .env` and fill in `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID`, plus an LLM key if you aren't using Claude Code.
 2. Provide your style guide. Either copy it to `prompts/style-guide.md` (git-ignored) or set `STYLE_GUIDE_PATH` in `.env`. It must follow the Part 1 (script) / Part 2 (critique) / Part 3 (input template) structure.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You may use, change and share lecture-forge, but if you run a changed copy for other people, including over a network as a hosted service, you must offer them its source under the same licence.
+
+The licence covers this code only. It gives you no rights to the books you feed it.
