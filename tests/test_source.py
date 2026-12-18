@@ -366,10 +366,43 @@ def test_books_of_one_page_size_are_told_by_scans(tmp_path, first, second, why):
     assert books(src) == [Book(1, 60, ""), Book(61, 120, why)]
 
 
-def test_three_books_by_size_and_then_by_scans(tmp_path):
-    runs = [(45, OCTAVO, "t"), (45, LETTER, "s"), (45, LETTER, "t")]
+@pytest.mark.parametrize(
+    "runs",
+    [
+        [(45, OCTAVO, "t"), (45, LETTER, "s"), (45, LETTER, "t")],
+        [(45, OCTAVO, "s"), (45, OCTAVO, "t"), (45, LETTER, "t")],
+    ],
+)
+def test_three_books_told_by_size_and_by_scans(tmp_path, runs):
     src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
     assert [(b.start, b.end) for b in books(src)] == [(1, 45), (46, 90), (91, 135)]
+
+
+def test_a_cover_goes_to_the_book_its_size_is_closer_to(tmp_path):
+    back, front = (550, 700), (640, 820)
+    runs = [(45, OCTAVO, "t"), (1, back, "t"), (1, front, "t"), (45, LETTER, "t")]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    assert books(src) == [Book(1, 46, ""), Book(47, 92, SIZES_CHANGE)]
+
+
+def test_pages_cropped_a_little_apart_count_together(tmp_path):
+    crops = [(1, (548 + i % 5, 666 - i % 7), "s") for i in range(60)]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *crops, (40, LETTER, "s")))
+    assert [(b.start, b.end) for b in books(src)] == [(1, 60), (61, 100)]
+
+
+@pytest.mark.parametrize("first,back", [(40, 1), (100, 3)])
+def test_back_pages_the_size_of_the_first_book_hide_nothing(tmp_path, first, back):
+    runs = [(first, OCTAVO, "t"), (40, LETTER, "t"), (back, OCTAVO, "t")]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    second = Book(first + 1, src.length, SIZES_CHANGE)
+    assert books(src) == [Book(1, first, ""), second]
+
+
+def test_an_insert_does_not_stand_for_the_book_around_it(tmp_path):
+    runs = [(50, OCTAVO, "t"), (45, A4, "t"), (50, OCTAVO, "t"), (50, LETTER, "t")]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    assert books(src) == [Book(1, 145, ""), Book(146, 195, SIZES_CHANGE)]
 
 
 @pytest.mark.parametrize(
@@ -381,6 +414,7 @@ def test_three_books_by_size_and_then_by_scans(tmp_path):
         [(50, A4, "t"), (45, LETTER, "s"), (50, A4, "t")],  # of its own size
         [(90, A4, "t"), (39, LETTER, "s")],  # too short to be a book
         [(50, (548, 666), "s"), (50, (551, 664), "s")],  # scans cropped a little apart
+        [(40, (600, 800), "s"), (40, (609, 812), "s")],  # 1.5% each way
         [(50, A4, "t"), (50, (842, 595), "t")],  # turned pages
         [(30, A4, "b"), (80, A4, "t")],  # blank pages
         [(5, A4, "t")],

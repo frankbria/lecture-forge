@@ -1,7 +1,7 @@
 """Load source material. Locations are 1-based and inclusive: pages for PDFs, lines for text."""
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
@@ -192,6 +192,21 @@ def _size_gap(a: tuple[int, int], b: tuple[int, int]) -> float:
     return sum(abs(x - y) / max(x, y) for x, y in zip(a, b, strict=True))
 
 
+def _alike(sizes: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The sizes, with those within 2% of a commoner one replaced by it: the scanned pages
+    of one book are not cropped alike."""
+    common = {}
+    for size, _ in Counter(sizes).most_common():
+        common[size] = next(
+            (
+                c for c in common.values()
+                if all(abs(x - y) <= 0.02 * max(x, y) for x, y in zip(size, c, strict=True))
+            ),
+            size,
+        )  # fmt: skip
+    return [common[size] for size in sizes]
+
+
 def _cuts[K](pages: list[K], gap: Callable[[K, K], float]) -> list[tuple[int, K, K]]:
     """(index, kind before, kind after) of each lasting change in the kind of page. Kinds
     that take turns, or come back after an insert, belong to one book."""
@@ -201,14 +216,12 @@ def _cuts[K](pages: list[K], gap: Callable[[K, K], float]) -> list[tuple[int, K,
     spans = []
     for kind, at in where.items():
         if len(at) >= BOOK_PAGES:
-            stray = (
-                len(at) // 50
-            )  # a blank page or a cover can look like the other book
+            # blank pages, or a cover like the other book
+            stray = 1 + len(at) // 50
             spans.append((at[stray], at[-1 - stray], kind))
     bodies = []
     for span in sorted(spans, key=lambda s: s[:2]):
-        # sizes 2% apart are one book's: scanned pages are not cropped alike
-        if bodies and (span[0] <= bodies[-1][1] or gap(span[2], bodies[-1][2]) <= 0.02):
+        if bodies and span[0] <= bodies[-1][1]:
             bodies[-1] = max(bodies[-1], span, key=lambda s: s[1])
         else:
             bodies.append(span)
@@ -235,7 +248,7 @@ def books(src: Source) -> list[Book]:
             *((_size(page), _is_scan(page)) for page in doc), strict=True
         )
     starts = {0: ""}
-    for cut, a, b in _cuts(list(sizes), _size_gap):
+    for cut, a, b in _cuts(_alike(sizes), _size_gap):
         starts[cut] = (
             f"the page size changes from {a[0]}x{a[1]} to {b[0]}x{b[1]} points"
         )
