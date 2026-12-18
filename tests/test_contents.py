@@ -229,6 +229,13 @@ def test_a_failed_first_look_is_the_error_itself(scan):
         find_chapters(scan, call)
 
 
+def test_blank_pages_among_the_first_ones_are_sent_too(tmp_path):
+    src = open_source(scanned_pdf(tmp_path / "b.pdf", "bsbs"))
+    llm = Reader({"1 Vectors": (1, 2)}, first=2)
+    assert find_chapters(src, llm) == [("1 Vectors", 2)]
+    assert llm.calls[0] == [1, 2, 3, 4]
+
+
 def test_turned_pages_are_sent_upright_under_their_label(tmp_path):
     doc = pymupdf.open()
     for turn in (0, 90, 180, 270):
