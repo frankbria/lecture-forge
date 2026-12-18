@@ -1,3 +1,5 @@
+import random
+
 import pymupdf
 import pytest
 
@@ -12,6 +14,8 @@ from lecture_forge.source import (
     outline,
     scanned_pages,
     slice_pdf,
+    split_parts,
+    split_pdf,
 )
 
 
@@ -435,7 +439,10 @@ def test_a_text_source_is_one_book(notes):
 @pytest.mark.parametrize("start,end", [(1, 100), (50, 51), (40, 60)])
 def test_a_part_over_two_books_is_refused(tmp_path, start, end):
     src = open_source(two_books(tmp_path / "b.pdf"))
-    with pytest.raises(ValueError, match="2 books.*; use a page range inside one"):
+    with pytest.raises(
+        ValueError,
+        match="2 books.*; split it into one file per book, use a page range inside one",
+    ):
         check_one_book(src, start, end)
 
 
@@ -445,3 +452,96 @@ def test_a_part_inside_one_book_is_refused_only_as_a_chapter(tmp_path, start, en
     assert check_one_book(src, start, end) == books_note(src)
     with pytest.raises(ValueError, match="seems to hold 2 books"):
         check_one_book(src, start, end, chapter=True)
+
+
+# --- splitting --------------------------------------------------------------------------
+
+
+def split(src, ranges=None):
+    parts = split_parts(src, ranges)
+    split_pdf(src, parts)
+    return [open_source(out) for _, _, out in parts]
+
+
+def looks(path, start, end):
+    """The text and the pixels of pages start..end."""
+    with pymupdf.open(path) as doc:
+        return [
+            (doc[i].rect, doc[i].get_text(), doc[i].get_pixmap().samples)
+            for i in range(start - 1, end)
+        ]
+
+
+def test_split_writes_each_book_with_its_own_bookmarks(tmp_path):
+    src = open_source(two_books(tmp_path / "b.pdf"))
+    before = src.path.read_bytes()
+    first, second = split(src)
+    assert (first.path.name, second.path.name) == (
+        "b (pages 1-50).pdf", "b (pages 51-100).pdf"
+    )  # fmt: skip
+    assert looks(first.path, 1, first.length) == looks(src.path, 1, 50)
+    assert looks(second.path, 1, second.length) == looks(src.path, 51, 100)
+    assert outline(first) == []
+    assert chapters(second) == [("One", 3, 19), ("Two", 20, 50)]
+    assert books_note(first) is None and books_note(second) is None
+    assert src.path.read_bytes() == before
+
+
+def test_split_leaves_out_the_other_parts_data(tmp_path):
+    doc = pymupdf.open()
+    noise = pymupdf.Pixmap(pymupdf.csRGB, 200, 200, random.Random(1).randbytes(120_000), False)  # fmt: skip
+    doc.new_page().insert_image(pymupdf.Rect(0, 0, 200, 200), pixmap=noise)
+    doc.new_page().insert_text((72, 72), "small")
+    doc.save(tmp_path / "b.pdf")
+    _, small = split(open_source(tmp_path / "b.pdf"), [(1, 1), (2, 2)])
+    assert small.path.stat().st_size < 20_000
+
+
+def test_a_bookmark_whose_parent_is_in_another_part_moves_up(tmp_path):
+    toc = [
+        [1, "All", 1], [2, "A", 2], [3, "A.1", 3], [2, "B", 6], [3, "B.1", 7],
+        [2, "C", 8], [1, "Nowhere", -1], [1, "Index", 9],
+    ]  # fmt: skip
+    src = open_source(toc_pdf(tmp_path / "b.pdf", 10, toc))
+    first, second = split(src, [(1, 5), (6, 10)])
+    assert outline(first) == [(1, "All", 1), (2, "A", 2), (3, "A.1", 3)]
+    assert outline(second) == [(1, "B", 1), (2, "B.1", 2), (1, "C", 3), (1, "Index", 4)]
+
+
+def test_a_bookmark_that_moves_up_does_not_join_the_one_before_it(tmp_path):
+    toc = [[1, "Intro", 2], [1, "Part", 1], [2, "Chapter", 3], [3, "Section", 4]]
+    (part,) = split(open_source(toc_pdf(tmp_path / "b.pdf", 5, toc)), [(2, 4)])
+    assert outline(part) == [(1, "Intro", 1), (1, "Chapter", 2), (2, "Section", 3)]
+
+
+@pytest.mark.parametrize(
+    "ranges,message",
+    [
+        ([(1, 3), (3, 5)], "1-3 and 3-5 overlap"),
+        ([(4, 5), (1, 4)], "1-4 and 4-5 overlap"),
+        ([(1, 2), (3, 6)], "Bad range 3-6"),
+        ([(0, 2)], "Bad range 0-2"),
+        ([(3, 2)], "Bad range 3-2"),
+        (None, "book.pdf seems to be one book; give the page range"),
+    ],
+)
+def test_split_refuses_bad_ranges_and_a_single_book(book, ranges, message):
+    with pytest.raises(ValueError, match=message):
+        split_parts(open_source(book), ranges)
+
+
+def test_split_rejects_a_text_source(notes):
+    with pytest.raises(ValueError, match="Only PDF"):
+        split_parts(open_source(notes), [(1, 2)])
+
+
+def test_split_never_overwrites_and_leaves_no_half_split(book):
+    src = open_source(book)
+    parts = split_parts(src, [(1, 3), (4, 5)])
+    (_, _, first), (_, _, second) = parts
+    second.write_text("mine")
+    with pytest.raises(FileExistsError, match="already exists"):
+        split_parts(src, [(1, 3), (4, 5)])
+    with pytest.raises(FileExistsError):  # it appeared after the parts were shown
+        split_pdf(src, parts)
+    assert second.read_text() == "mine" and not first.exists()

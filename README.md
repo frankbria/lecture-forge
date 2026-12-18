@@ -4,7 +4,7 @@ Turn textbook chapters into Feynman-style, chalkboard-free audio lectures you ca
 
 PDF / Markdown / text → episode plan → script (written, then critiqued) → ElevenLabs MP3 in your Dropbox.
 
-**Status:** Milestones 1–6 done: config, source loading, PDF slicing, style-guide loader, the `outline`, `plan`, `write`, `render` and `run` commands, and swappable LLM providers (Claude Code on your subscription, Claude API, OpenAI) with retry and provider switching. Verified end to end on a real 54-page chapter (8 episodes planned and written, rendered to Dropbox). See [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
+**Status:** Milestones 1–6 done: config, source loading, PDF slicing, style-guide loader, the `outline`, `split`, `plan`, `write`, `render` and `run` commands, and swappable LLM providers (Claude Code on your subscription, Claude API, OpenAI) with retry and provider switching. Verified end to end on a real 54-page chapter (8 episodes planned and written, rendered to Dropbox). See [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md).
 
 ## Usage
 
@@ -13,6 +13,7 @@ Available now:
 ```bash
 uv tool install --editable .              # once: puts `lecture-forge` and its short alias `lforge` on your PATH
 lecture-forge outline book.pdf                  # length + bookmarks/headings of a PDF/md/txt source
+lecture-forge split merged.pdf                  # one PDF per book, when a file holds several
 lecture-forge plan book.pdf --series topology   # proposes series/topology/plan.yaml; review and edit it
 lecture-forge plan book.pdf --series ch3 --range 120-185   # plan one chapter of a full book
 lecture-forge run book.pdf --series ch3 --chapter 3   # range from the PDF's bookmarks (see outline)
@@ -28,7 +29,7 @@ lecture-forge run book.pdf --series ch4 --range 186-240 --continues ch3   # open
 
 The planner reads the content itself and breaks at clean concept boundaries, one central idea and at most 30 minutes per episode. Each episode records why it ends where it does.
 
-A PDF that looks like several books merged into one file is reported by `outline`, and `plan` and `run` stop before spending anything. Plan pages inside one of the books with `--range`, or pass `--one-book` if the guess is wrong.
+A PDF that looks like several books merged into one file is reported by `outline`, and `plan` and `run` stop before spending anything. `lecture-forge split book.pdf` writes one PDF per book next to the original, each with its own bookmarks, and leaves the original as it is. If the guessed boundary is wrong or missing, give the pages of each part: `lecture-forge split book.pdf --range 1-520 521-1032`. Or plan pages inside one of the books with `--range`, or pass `--one-book` if it is one book after all.
 
 `write` drafts each episode under your style guide, critiques and revises it against the source, and saves `series/<slug>/episodes/NN/script.txt` (spoken text only) plus the production notes, puzzle answer and summary that the next episode builds on. Read the scripts before rendering.
 

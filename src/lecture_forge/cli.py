@@ -29,6 +29,8 @@ from lecture_forge.source import (
     open_source,
     outline,
     scanned_note,
+    split_parts,
+    split_pdf,
 )
 from lecture_forge.style_guide import StyleGuideError, load_style_guide
 from lecture_forge.write import (
@@ -54,8 +56,11 @@ ADVICE = {
     "write_episode": " (lecture-forge write)",
     "rewrite_stale": "; rewrite it: lecture-forge write {series} --episode {episode}",
     "one_book": (
-        "; plan pages inside one of them with --range, or pass --one-book if the file "
-        "really is one book"
+        "; split it into one PDF per book (lecture-forge split), plan pages inside one of "
+        "them with --range, or pass --one-book if the file really is one book"
+    ),
+    "split_ranges": (
+        "; to split it anyway, give the pages of each part, e.g. --range 1-520 521-1032"
     ),
     "smaller_part": (
         ". Use a smaller page range: plan one chapter at a time with --range "
@@ -144,6 +149,17 @@ def _range(text: str | None, src: Source) -> tuple[int, int]:
     if not 1 <= start <= end <= src.length:
         raise ValueError(f"Bad range {start}-{end}: {src.path.name} has 1-{src.length}")
     return start, end
+
+
+def cmd_split(args: argparse.Namespace) -> None:
+    src = open_source(args.source)
+    ranges = [_range(text, src) for text in args.range] if args.range else None
+    parts = split_parts(src, ranges)
+    print(f"Splitting {src.path.name} ({src.length} pages):")
+    for start, end, out in parts:
+        print(f"  pages {start}-{end} -> {out}", flush=True)
+    split_pdf(src, parts)
+    print(f"Done. {src.path.name} is unchanged.")
 
 
 def _chapter(n: int, src: Source) -> tuple[str, int, int]:
@@ -408,6 +424,17 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("outline", help="show a source's length and bookmarks/headings")
     p.add_argument("source")
     p.set_defaults(func=cmd_outline)
+    p = sub.add_parser(
+        "split", help="split a PDF that holds several books into one PDF per book"
+    )
+    p.add_argument("source")
+    p.add_argument(
+        "--range",
+        nargs="+",
+        metavar="A-B",
+        help="the pages of each part, e.g. 1-520 521-1032 (default: the books found)",
+    )
+    p.set_defaults(func=cmd_split)
     p = sub.add_parser("plan", help="propose an episode plan (series/<slug>/plan.yaml)")
     p.add_argument("source")
     p.add_argument(

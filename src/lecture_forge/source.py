@@ -287,7 +287,8 @@ def check_one_book(
     if note and (chapter or not inside):
         raise advised(
             ValueError(note),
-            "; use a page range inside one of them, or say that the file is one book",
+            "; split it into one file per book, use a page range inside one of them, "
+            "or say that the file is one book",
             "one_book",
         )
     return note
@@ -303,3 +304,68 @@ def slice_pdf(src: Source, start: int, end: int, out: str | Path) -> Path:
         part.insert_pdf(doc, from_page=start - 1, to_page=end - 1)
         part.save(out)
     return out
+
+
+def split_parts(
+    src: Source, ranges: list[tuple[int, int]] | None = None
+) -> list[tuple[int, int, Path]]:
+    """(first page, last page, new file beside the source) of each part to split a PDF
+    into: the books it seems to hold, or the ranges given. Writes nothing, so a front end
+    can show the parts first."""
+    if src.kind != "pdf":
+        raise ValueError("Only PDF sources can be split")
+    if ranges is None:
+        ranges = [(b.start, b.end) for b in books(src)]
+        if len(ranges) == 1:
+            raise advised(
+                ValueError(f"{src.path.name} seems to be one book"),
+                "; give the page range of each part to split it anyway",
+                "split_ranges",
+            )
+    for start, end in ranges:
+        _check_range(src, start, end)
+    for (a, b), (c, d) in pairwise(sorted(ranges)):
+        if c <= b:
+            raise ValueError(f"Page ranges {a}-{b} and {c}-{d} overlap")
+    parts = [
+        (a, b, src.path.with_name(f"{src.path.stem} (pages {a}-{b}).pdf"))
+        for a, b in ranges
+    ]
+    for _, _, out in parts:
+        if out.exists():
+            raise FileExistsError(f"{out} already exists; move or delete it first")
+    return parts
+
+
+def _part_toc(toc: list[list], start: int, end: int) -> list[list]:
+    """The bookmarks on pages start..end, renumbered. One whose parent is on another part's
+    page moves up a level: pymupdf's own select() would drop it."""
+    kept, parents = [], []
+    for level, title, page in toc:
+        while parents and parents[-1][0] >= level:
+            parents.pop()
+        inside = start <= page <= end
+        if inside:
+            kept.append([1 + sum(k for _, k in parents), title, page - start + 1])
+        parents.append((level, inside))
+    return kept
+
+
+def split_pdf(src: Source, parts: list[tuple[int, int, Path]]) -> None:
+    """Write each of split_parts() as a PDF with its own bookmarks. Never overwrites a file;
+    if one can't be written, none of the parts is left behind."""
+    written = []
+    try:
+        for start, end, out in parts:
+            with pymupdf.open(src.path) as doc:
+                toc = _part_toc(doc.get_toc(), start, end)
+                doc.select(range(start - 1, end))
+                doc.set_toc(toc)
+                data = doc.tobytes(garbage=3)  # without the other parts' pages
+            with out.open("xb") as f:
+                written.append(out)
+                f.write(data)
+    except BaseException:  # Ctrl-C too
+        for out in written:
+            out.unlink()
+        raise
