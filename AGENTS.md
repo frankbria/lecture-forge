@@ -22,10 +22,10 @@ uv run ruff format --check .
 
 ## Layout
 
-- `cli.py`: argparse commands (`outline`, `plan`, `write`, `render`, `run`). A front end only: it formats, prints and prompts. Decisions belong in the engine modules below, so a GUI can call them too (REQUIREMENTS, Goals).
+- `cli.py`: argparse commands (`outline`, `split`, `plan`, `write`, `render`, `run`). A front end only: it formats, prints and prompts. Decisions belong in the engine modules below, so a GUI can call them too (REQUIREMENTS, Goals).
 - `config.py`: settings from `.env`, overridden by the environment
 - `errors.py`: `advised`, which adds neutral advice to an error and names the remedy, so a front end can say it its own way (`cli.ADVICE`)
-- `source.py`: PDF/text loading, outline, PDF slicing, whether a PDF seems to hold several books (`books`, `check_one_book`)
+- `source.py`: PDF/text loading, outline, PDF slicing, whether a PDF seems to hold several books (`books`, `check_one_book`), splitting it (`split_parts`, `split_pdf`)
 - `style_guide.py`: splits the owner's style guide into its parts
 - `providers.py`: LLM providers (claude-code, anthropic, openai), the retry policy, and provider switching (`complete_switching`, with a `choose` callback)
 - `plan.py`: episode planning and `plan.yaml` validation, series folders (`series_dir`), whether a plan may be written (`check_new_plan`), whether one series can continue another (`check_continues`), whether an existing plan can be reused (`reusable_plan`)

@@ -75,6 +75,33 @@ def test_outline_reports_several_books_in_one_file(tmp_path, capsys):
     ]
 
 
+def test_split_shows_the_parts_and_writes_them(tmp_path, capsys):
+    path = two_books(tmp_path / "b.pdf")
+    assert main(["split", str(path)]) == 0
+    first, second = tmp_path / "b (pages 1-50).pdf", tmp_path / "b (pages 51-100).pdf"
+    assert capsys.readouterr().out == (
+        f"Splitting b.pdf (100 pages):\n  pages 1-50 -> {first}\n"
+        f"  pages 51-100 -> {second}\nDone. b.pdf is unchanged.\n"
+    )
+    assert main(["split", str(path)]) == 1
+    assert f"error: {first} already exists" in capsys.readouterr().err
+    assert main(["outline", str(second)]) == 0
+    assert "problem:" not in capsys.readouterr().out
+
+
+def test_split_takes_the_ranges_given(tmp_path, capsys):
+    path = toc_pdf(tmp_path / "b.pdf", 10, BOOK_TOC)
+    assert main(["split", str(path)]) == 1
+    assert "error: b.pdf seems to be one book; to split it anyway, give the pages of each part, e.g. --range" in capsys.readouterr().err  # fmt: skip
+    assert main(["split", str(path), "--range", "1-4", "five"]) == 1
+    assert "--range must look like 12-30, got 'five'" in capsys.readouterr().err
+    assert list(tmp_path.iterdir()) == [path]
+    assert main(["split", str(path), "--range", "1-4", "5-9"]) == 0
+    assert {p.name for p in tmp_path.iterdir()} == {
+        "b.pdf", "b (pages 1-4).pdf", "b (pages 5-9).pdf"
+    }  # fmt: skip
+
+
 @pytest.mark.parametrize("name", ["lecture-forge", "lforge"])
 def test_each_command_name_runs_and_shows_itself(name):
     exe = Path(sys.executable).parent / name
