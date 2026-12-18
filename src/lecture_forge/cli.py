@@ -6,7 +6,7 @@ from pathlib import Path
 
 from lecture_forge import render
 from lecture_forge.config import ConfigError, Settings, load_settings
-from lecture_forge.contents import check_findable, find_chapters, save_chapters
+from lecture_forge.contents import find_chapters, save_chapters
 from lecture_forge.plan import (
     CONTINUES_RULE,
     MAX_MINUTES,
@@ -122,7 +122,6 @@ def llm(
 
 def _find_chapters(src: Source) -> None:
     """outline --find-chapters: have the LLM read them, and keep them beside the PDF."""
-    check_findable(src)  # before an LLM call is spent
     settings = load_settings(root=ROOT)
 
     def show(event: Progress) -> None:

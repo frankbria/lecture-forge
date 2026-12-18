@@ -7,14 +7,16 @@ import re
 import pymupdf
 import pytest
 from test_plan import episode, plan_json
+from test_render import FakeTTS
 from test_source import A4, paged_pdf, scanned_pdf, toc_pdf
 from test_write import TEMPLATE, critique_reply, draft_reply
 
-from lecture_forge import providers
+from lecture_forge import providers, render
 from lecture_forge.cli import main
 from lecture_forge.contents import (
     CONFIRM,
     CONTENTS,
+    _window,
     check_findable,
     find_chapters,
     save_chapters,
@@ -98,6 +100,25 @@ def test_chapters_are_found_where_the_shift_changes_partway(scan):
     ]
 
 
+@pytest.mark.parametrize(
+    "pages,where",
+    [
+        ({}, (14, 18)),  # printed 11, with printed page 1 on page 6
+        ({0: 6}, (14, 18)),
+        ({0: 6, 2: 30}, (14, 22)),  # shifted by 5 before it and by 9 after it
+        ({0: 15, 2: 17}, (16, 16)),  # never past the confirmed ones around it
+    ],
+)
+def test_a_start_is_looked_for_between_the_confirmed_chapters(pages, where):
+    window = _window(1, [1, 11, 21], pages, 6, 2, 70)
+    assert (window[0], window[-1]) == where
+
+
+def test_a_shift_that_is_wrong_for_every_chapter_gets_the_wider_look(scan):
+    llm = Reader({"1 Vectors": (1, 11), "2 Fields": (11, 21)}, first=6)
+    assert find_chapters(scan, llm) == [("1 Vectors", 11), ("2 Fields", 21)]
+
+
 def test_two_calls_are_enough_when_every_chapter_is_where_it_should_be(scan):
     llm = Reader({"1 Vectors": (1, 6), "2 Fields": (11, 16)})
     assert find_chapters(scan, llm) == [("1 Vectors", 6), ("2 Fields", 16)]
@@ -116,6 +137,15 @@ def test_a_start_whose_heading_is_not_the_chapters_is_not_taken(scan, headings, 
     book = dict(list(BOOK.items())[:3])
     found = find_chapters(scan, Reader(book, **headings))
     assert [page for _, page in found] == pages
+
+
+def test_one_word_of_a_long_title_is_not_its_heading(scan):
+    title = "1 Special Relativity and Flat Spacetime"
+    running = Reader({title: (1, 6)}, ch1="Relativity")
+    with pytest.raises(PlanError, match="none of the 1 chapters"):
+        find_chapters(scan, running)
+    short = Reader({title: (1, 6)}, ch1="Special relativity, flat")
+    assert find_chapters(scan, short) == [(title, 6)]
 
 
 def test_a_page_outside_the_ones_named_for_the_chapter_is_not_taken(scan):
@@ -138,6 +168,7 @@ def test_chapters_never_share_a_page_or_go_backwards(scan):
         ({}, 6, "no table of contents could be read in the first 40 pages of scan.pdf"),
         (BOOK, None, "no printed page number could be read"),
         (BOOK, 30, "none of the 5 chapters"),
+        (BOOK, 1000, "none of the 5 chapters"),  # no such page: nothing to look at
     ],
 )
 def test_a_book_whose_chapters_cannot_be_found_is_an_error(scan, book, first, message):
@@ -352,7 +383,7 @@ def test_a_chapter_that_is_not_confirmed_is_reported(scan, project, capsys):
     ],
 )
 def test_every_command_works_on_scanned_mixed_and_text_pdfs(
-    tmp_path, project, capsys, pages, note
+    tmp_path, project, monkeypatch, capsys, pages, note
 ):
     pdf = str(scanned_pdf(tmp_path / "b.pdf", pages))
 
@@ -364,12 +395,20 @@ def test_every_command_works_on_scanned_mixed_and_text_pdfs(
         return critique_reply() if "SCRIPT TO REVIEW" in user else draft_reply()
 
     project(fake)
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "k")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "voice-1")
+    monkeypatch.setenv("LECTURE_FORGE_OUTPUT_DIR", str(tmp_path / "Lectures"))
+    tts = FakeTTS()
+    monkeypatch.setattr(render, "elevenlabs_tts", lambda s, **kw: tts)
+    monkeypatch.setattr(render, "characters_left", lambda s: 100_000)
     for command in (
         ["outline", pdf],
         ["plan", pdf, "--series", "s", "--auto"],
         ["write", "s", "--all", "--auto"],
+        ["run", pdf, "--series", "r", "--auto", "--yes"],
     ):
         assert main(command) == 0
         out = capsys.readouterr().out
         assert (note in out) if note else ("note:" not in out), command
     assert (tmp_path / "series/s/episodes/01/script.txt").is_file()
+    assert len(list((tmp_path / "Lectures").rglob("*.mp3"))) == 1

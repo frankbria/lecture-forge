@@ -195,7 +195,7 @@ def find_chapters(
             and (w := _window(i, printed, pages, first, reach, src.length))
         }
         if not windows:
-            break
+            continue
         on_progress(Progress("confirm", done=len(pages), total=len(titles)))
         asked = "\n".join(
             f"chapter {i + 1}: {titles[i]!r}, source pages {w[0]}-{w[-1]}"
@@ -215,11 +215,11 @@ def find_chapters(
             earlier = max((p for j, p in pages.items() if j < i), default=0)
             if page in window and page > earlier and _same_title(titles[i], heading):
                 pages[i] = page
-        if not pages:
-            raise PlanError(
-                f"none of the {len(titles)} chapters in the table of contents of "
-                f"{src.path.name} could be confirmed on its page"
-            )
+    if not pages:
+        raise PlanError(
+            f"none of the {len(titles)} chapters in the table of contents of "
+            f"{src.path.name} could be confirmed on its page"
+        )
     return [(title, pages.get(i)) for i, title in enumerate(titles)]
 
 
