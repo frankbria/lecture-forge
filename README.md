@@ -13,6 +13,7 @@ Available now:
 ```bash
 uv tool install --editable .              # once: puts `lecture-forge` and its short alias `lforge` on your PATH
 lecture-forge outline book.pdf                  # length + bookmarks/headings of a PDF/md/txt source
+lecture-forge outline scan.pdf --find-chapters  # a PDF without bookmarks: the LLM finds the chapters (2-3 calls)
 lecture-forge split merged.pdf                  # one PDF per book, when a file holds several
 lecture-forge plan book.pdf --series topology   # proposes series/topology/plan.yaml; review and edit it
 lecture-forge plan book.pdf --series ch3 --range 120-185   # plan one chapter of a full book
@@ -28,6 +29,8 @@ lecture-forge run book.pdf --series ch4 --range 186-240 --continues ch3   # open
 `lforge` is the same command under a shorter name: `lforge outline book.pdf`. Help and usage errors show the name you typed. If you installed before the alias existed, run `uv tool install --editable . --force` once to get it.
 
 The planner reads the content itself and breaks at clean concept boundaries, one central idea and at most 30 minutes per episode. Each episode records why it ends where it does.
+
+Scanned books work like typed ones: the LLM reads the page images. A scan usually has no bookmarks, so ask for its chapters once with `outline --find-chapters`. The LLM reads the contents pages, each chapter's start is checked on the page itself, and the result is saved beside the PDF as `<name>.chapters.yaml`, which you can edit. After that `outline` lists the chapters and `--chapter N` works. A start that can't be confirmed is reported for you to fill in.
 
 A PDF that looks like several books merged into one file is reported by `outline`, and `plan` and `run` stop before spending anything. `lecture-forge split book.pdf` writes one PDF per book next to the original, each with its own bookmarks, and leaves the original as it is. If the guessed boundary is wrong or missing, give the pages of each part: `lecture-forge split book.pdf --range 1-520 521-1032`. Or plan pages inside one of the books with `--range`, or pass `--one-book` if it is one book after all.
 

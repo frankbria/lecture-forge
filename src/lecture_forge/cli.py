@@ -6,6 +6,7 @@ from pathlib import Path
 
 from lecture_forge import render
 from lecture_forge.config import ConfigError, Settings, load_settings
+from lecture_forge.contents import check_findable, find_chapters, save_chapters
 from lecture_forge.plan import (
     CONTINUES_RULE,
     MAX_MINUTES,
@@ -25,12 +26,14 @@ from lecture_forge.source import (
     Source,
     books_note,
     chapters,
+    chapters_path,
     check_one_book,
     open_source,
     outline,
     scanned_note,
     split_parts,
     split_pdf,
+    unplaced_chapters,
 )
 from lecture_forge.style_guide import StyleGuideError, load_style_guide
 from lecture_forge.write import (
@@ -117,8 +120,28 @@ def llm(
     )
 
 
+def _find_chapters(src: Source) -> None:
+    """outline --find-chapters: have the LLM read them, and keep them beside the PDF."""
+    check_findable(src)  # before an LLM call is spent
+    settings = load_settings(root=ROOT)
+
+    def show(event: Progress) -> None:
+        if event.stage == "contents":
+            print(f"Reading the contents pages with {settings.provider}...", flush=True)
+        elif event.stage == "confirm":
+            left = event.total - event.done
+            print(f"Looking for the first page of {left} chapters...", flush=True)
+        elif event.stage == "note":
+            print(event.note)
+
+    found = find_chapters(src, _provider_call(settings, False), on_progress=show)
+    print(f"Saved {save_chapters(src, found)}")
+
+
 def cmd_outline(args: argparse.Namespace) -> None:
     src = open_source(args.source)
+    if args.find_chapters:
+        _find_chapters(src)
     unit = "pages" if src.kind == "pdf" else "lines"
     print(f"{src.path.name}: {src.length} {unit}")
     if problem := books_note(src):
@@ -128,6 +151,10 @@ def cmd_outline(args: argparse.Namespace) -> None:
     entries = outline(src)
     if not entries:
         print("(no bookmarks or headings found)")
+        if src.kind == "pdf":
+            print(
+                f"To have the LLM read the chapters from the contents pages: {_finder(src)}"
+            )
     # The numbers --chapter takes. A top-level bookmark that starts no chapter is on an
     # earlier page than the next chapter, so the page tells the two apart.
     starts = [start for _, start, _ in chapters(src)]
@@ -138,6 +165,22 @@ def cmd_outline(args: argparse.Namespace) -> None:
             n += 1
             number = f"{n}. "
         print(f"{'  ' * (level - 1)}{number}{title}  [{loc}]")
+    if entries and not starts and src.kind == "pdf" and (problem := _unplaced(src)):
+        print(f"problem: {problem}")
+
+
+def _finder(src: Source) -> str:
+    return f'lecture-forge outline "{src.path}" --find-chapters'
+
+
+def _unplaced(src: Source) -> str | None:
+    """What to do about saved chapters without a page, if there are any."""
+    if not (titles := unplaced_chapters(src)):
+        return None
+    return (
+        f"the first page of {', '.join(map(repr, titles))} couldn't be confirmed. Put it in "
+        f"{chapters_path(src)}, or delete the entry there; --chapter works after that"
+    )
 
 
 def _range(text: str | None, src: Source) -> tuple[int, int]:
@@ -166,8 +209,14 @@ def _chapter(n: int, src: Source) -> tuple[str, int, int]:
     """--chapter N: (title, first page, last page) of the Nth top-level bookmark."""
     found = chapters(src)
     if not found:
+        if src.kind == "pdf" and not outline(src):
+            raise ValueError(
+                f"{src.path.name} has no chapter bookmarks; use --range, or have the LLM "
+                f"find the chapters: {_finder(src)}"
+            )
         raise ValueError(
-            f"{src.path.name} has no chapter bookmarks; use --range "
+            (src.kind == "pdf" and _unplaced(src))
+            or f"{src.path.name} has no chapter bookmarks; use --range "
             "(see lecture-forge outline)"
         )
     if not 1 <= n <= len(found):
@@ -294,6 +343,8 @@ def cmd_write(args: argparse.Namespace) -> None:
             f"Episode {ep['n']}: {ep['title']} ({where}): drafting, then critiquing...",
             flush=True,
         )
+        if note := scanned_note(plan["source"], ep["start"], ep["end"]):
+            print(f"  {note}")
         w = write_episode(plan, ep, guide, call, series_dir)
         print(f"  -> {w.dir / 'script.txt'}  {w.words} words, ~{w.minutes:.0f} min")
         if w.minutes > MAX_MINUTES:
@@ -423,6 +474,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(required=True)
     p = sub.add_parser("outline", help="show a source's length and bookmarks/headings")
     p.add_argument("source")
+    p.add_argument(
+        "--find-chapters",
+        action="store_true",
+        help="for a PDF without bookmarks: have the LLM read its contents pages and find "
+        "where each chapter starts (2-3 LLM calls), and save that beside the PDF",
+    )
     p.set_defaults(func=cmd_outline)
     p = sub.add_parser(
         "split", help="split a PDF that holds several books into one PDF per book"

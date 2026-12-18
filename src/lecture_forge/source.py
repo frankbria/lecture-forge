@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 import pymupdf
+import yaml
 
 from lecture_forge.errors import advised
 
@@ -56,15 +57,56 @@ def open_source(path: str | Path) -> Source:
     raise ValueError(f"Unsupported source type {suffix!r}: use .pdf, .md or .txt")
 
 
+def chapters_path(src: Source) -> Path:
+    """Where the chapters found for a PDF without bookmarks are kept."""
+    return src.path.with_name(f"{src.path.stem}.chapters.yaml")
+
+
+def saved_chapters(src: Source) -> list[tuple[str, int | None]]:
+    """(title, first page) of each chapter in that file, which the owner may have edited;
+    the page is None where it isn't known. Empty without a file."""
+    path = chapters_path(src)
+    if not path.is_file():
+        return []
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        size = data.get("size")
+        found = [
+            (" ".join(str(c["title"]).split()), c["page"]) for c in data["chapters"]
+        ]
+    except (yaml.YAMLError, AttributeError, KeyError, TypeError) as e:
+        raise ValueError(f"{path} isn't a list of chapters with title and page") from e
+    if size not in (None, src.path.stat().st_size):
+        raise ValueError(f"{path} was made for another {src.path.name}; delete it")
+    last = 0
+    for title, page in found:
+        if page is None:
+            continue
+        if type(page) is not int or not last < page <= src.length:
+            raise ValueError(
+                f"{path}: page {page!r} of {title!r} must be a page of the PDF "
+                f"(1-{src.length}) after the chapter before it"
+            )
+        last = page
+    return found
+
+
+def unplaced_chapters(src: Source) -> list[str]:
+    """Titles of the saved chapters whose first page isn't known."""
+    return [title for title, page in saved_chapters(src) if page is None]
+
+
 def outline(src: Source) -> list[tuple[int, str, int]]:
-    """(level, title, location) for each PDF bookmark or Markdown heading."""
+    """(level, title, location) for each PDF bookmark or Markdown heading. A PDF without
+    bookmarks has the chapters saved for it, if any."""
     if src.kind == "pdf":
         with pymupdf.open(src.path) as doc:
-            return [  # a title can hold line breaks: keep each entry on one line
+            entries = [  # a title can hold line breaks: keep each entry on one line
                 (lvl, " ".join(title.split()), page)
                 for lvl, title, page in doc.get_toc()
                 if page >= 1
             ]
+        return entries or [(1, t, page) for t, page in saved_chapters(src) if page]
     lines = _read(src.path).splitlines()
     start = 0
     # YAML front matter: its closing --- underlines nothing. It has no blank lines, so a
@@ -105,8 +147,14 @@ def outline(src: Source) -> list[tuple[int, str, int]]:
 
 def chapters(src: Source) -> list[tuple[str, int, int]]:
     """(title, first page, last page) of each top-level PDF bookmark, in order: chapter
-    N is the Nth of them, whatever number the book prints. Text sources have none."""
+    N is the Nth of them, whatever number the book prints. Text sources have none. Nor has
+    a PDF while a saved chapter has no page: the numbers after it would be wrong, and the
+    chapter before it would run on."""
     if src.kind != "pdf":
+        return []
+    with pymupdf.open(src.path) as doc:
+        bookmarked = any(page >= 1 for _, _, page in doc.get_toc())
+    if not bookmarked and unplaced_chapters(src):
         return []
     starts: list[tuple[str, int]] = []
     for level, title, page in outline(src):
@@ -166,8 +214,11 @@ def scanned_note(src: Source, start: int = 1, end: int | None = None) -> str | N
     end = src.length if end is None else end
     if not (scanned := scanned_pages(src, start, end)):
         return None
+    breaks = [i for i, (a, b) in enumerate(pairwise(scanned), 1) if b > a + 1]
+    runs = [scanned[i:j] for i, j in pairwise([0, *breaks, len(scanned)])]
+    where = ", ".join(f"{r[0]}-{r[-1]}" if len(r) > 1 else f"{r[0]}" for r in runs)
     return (
-        f"note: {len(scanned)} of {end - start + 1} pages are scans (page images). "
+        f"note: {len(scanned)} of {end - start + 1} pages are scans (page images): {where}. "
         "The LLM reads them as images; nothing is OCR'd."
     )
 
