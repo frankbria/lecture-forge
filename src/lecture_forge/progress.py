@@ -23,10 +23,12 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Progress:
-    # "plan", "draft", "critique", "check", "piece", "join", "done" or "note"
+    # "contents", "confirm", "plan", "draft", "critique", "check", "piece", "join", "done"
+    # or "note"
     stage: str
     # "check": the first paragraph of the file checked, of how many paragraphs; "piece":
-    # the number of a cached file used or a request sent, of how many the episode needs
+    # the number of a cached file used or a request sent, of how many the episode needs;
+    # "confirm": the chapters whose start is confirmed so far, of how many
     done: int = 0
     total: int = 0
     # "repair round"; for a piece, "synthesizing" or "reused"; for a note, its text

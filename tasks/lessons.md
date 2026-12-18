@@ -268,3 +268,8 @@ Process and tooling lessons from working on this repo. Code and product follow-u
 - **Group near-equal values before counting them against a threshold.** The first version counted pages of each exact size, then treated sizes 2% apart as one. A scanned book whose pages are cropped a little apart had no size with 40 pages and vanished. codex found it; replacing each size by its commonest neighbour first fixed it and removed a condition.
 - **Test a heuristic at its smallest input.** An allowance of "2% of the pages" is zero pages for a 40-page book, so one cover hid the boundary. The tests had used longer books.
 - **A regex with `re.S` in an edit script can delete half a function.** The script matched a wrapped line's `)` far below the one meant. Use an exact `old` string copied from the file after `ruff format`, not from before it.
+
+## 2026-12-18: implementing #118 (PR #121)
+
+- **Choose live-check material that can show the failure.** The issue asked whether small subscripts are read correctly, and the one episode written speaks no equation, so it could not tell. One extra call that transcribes three index-heavy pages, compared with the page images, answered it.
+- **The second look earns its call.** On the real book the first pass confirmed 11 of 21 starts and left 10 unconfirmed; the wider pass found all ten. Report what a model didn't see and ask again before giving up.
