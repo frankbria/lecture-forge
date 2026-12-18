@@ -262,3 +262,9 @@ Process and tooling lessons from working on this repo. Code and product follow-u
 - **Measure every page before describing a file.** The issue was filed from three sampled pages ("each page is a thousand small images") and a bounding-box count read as a page count ("33 pages of images, 21 of vectors"). Counting all 54 pages gave 43 and 11, and showed that a rule for images alone would have fixed four pages in five. The issue body was corrected twice in an hour. One loop over the whole file costs two seconds.
 - **A bounding box is no measure of what is on a page.** Every page of a Microsoft Print to PDF file has a full-page background rectangle, so the box around its shapes is the page. The number of shapes told drawn text (607 at the least) from a blank page (none).
 - **A sentence that says what a rule excludes must carry every condition of the rule.** "At most 10 words and fewer than 200 shapes is not a scan" was false for a photo page with a caption, which the unchanged half of the rule still catches. The reviewer found it on the second look, in a change made to answer its first.
+
+## 2026-12-17: implementing #116
+
+- **Group near-equal values before counting them against a threshold.** The first version counted pages of each exact size, then treated sizes 2% apart as one. A scanned book whose pages are cropped a little apart had no size with 40 pages and vanished. codex found it; replacing each size by its commonest neighbour first fixed it and removed a condition.
+- **Test a heuristic at its smallest input.** An allowance of "2% of the pages" is zero pages for a 40-page book, so one cover hid the boundary. The tests had used longer books.
+- **A regex with `re.S` in an edit script can delete half a function.** The script matched a wrapped line's `)` far below the one meant. Use an exact `old` string copied from the file after `ruff format`, not from before it.
