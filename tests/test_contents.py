@@ -277,6 +277,14 @@ def test_saved_chapters_stand_in_for_bookmarks(scan):
     assert scan.path.read_bytes() == before
 
 
+def test_a_chapters_file_is_never_overwritten(scan):
+    path = chapters_path(scan)
+    path.write_text("mine")
+    with pytest.raises(FileExistsError, match="it is kept"):
+        save_chapters(scan, [("A", 6)])
+    assert path.read_text() == "mine"
+
+
 def test_there_are_no_chapters_while_one_has_no_page(scan):
     save_chapters(scan, [("A", 6), ("B", None), ("C", 30)])
     assert outline(scan) == [(1, "A", 6), (1, "C", 30)]

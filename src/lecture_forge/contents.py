@@ -226,6 +226,8 @@ def find_chapters(
 def save_chapters(src: Source, found: list[tuple[str, int | None]]) -> Path:
     """Keep the chapters in a file beside the PDF, which is never changed itself."""
     path = chapters_path(src)
+    if path.exists():  # made, perhaps by hand, while the LLM was reading
+        raise FileExistsError(f"{path} already holds the chapters; it is kept")
     data = {
         "size": src.path.stat().st_size,  # tells another PDF by the same name
         "chapters": [{"title": title, "page": page} for title, page in found],
