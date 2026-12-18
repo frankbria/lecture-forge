@@ -28,6 +28,8 @@ lecture-forge run book.pdf --series ch4 --range 186-240 --continues ch3   # open
 
 The planner reads the content itself and breaks at clean concept boundaries, one central idea and at most 30 minutes per episode. Each episode records why it ends where it does.
 
+A PDF that looks like several books merged into one file is reported by `outline`, and `plan` and `run` stop before spending anything. Plan pages inside one of the books with `--range`, or pass `--one-book` if the guess is wrong.
+
 `write` drafts each episode under your style guide, critiques and revises it against the source, and saves `series/<slug>/episodes/NN/script.txt` (spoken text only) plus the production notes, puzzle answer and summary that the next episode builds on. Read the scripts before rendering.
 
 A book done one chapter per series doesn't have to open each chapter cold. `--continues ch3` on `plan` or `run` writes `continues: ch3` into the new plan, and the first episode then recaps the last episode of series `ch3` and answers its closing puzzle. That episode has to be written first. You can also add the line to a `plan.yaml` by hand.

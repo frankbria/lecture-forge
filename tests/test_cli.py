@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_source import BOOK_TOC, scanned_pdf, toc_pdf
+from test_source import BOOK_TOC, SIZES_CHANGE, scanned_pdf, toc_pdf, two_books
 
 from lecture_forge.cli import main
 
@@ -65,6 +65,14 @@ def test_outline_notes_scanned_pages(tmp_path, capsys):
     assert "nothing is OCR'd" in out
     main(["outline", str(scanned_pdf(tmp_path / "text.pdf", "tb"))])
     assert "note:" not in capsys.readouterr().out
+
+
+def test_outline_reports_several_books_in_one_file(tmp_path, capsys):
+    assert main(["outline", str(two_books(tmp_path / "b.pdf"))]) == 0
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        "b.pdf: 100 pages",
+        f"problem: b.pdf seems to hold 2 books: pages 1-50, 51-100 ({SIZES_CHANGE} at page 51)",
+    ]
 
 
 @pytest.mark.parametrize("name", ["lecture-forge", "lforge"])

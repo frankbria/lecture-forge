@@ -2,7 +2,7 @@ import pytest
 import yaml
 from test_plan import episode, plan_json
 from test_render import FakeTTS
-from test_source import toc_pdf
+from test_source import toc_pdf, two_books
 from test_write import TEMPLATE, critique_reply, draft_reply
 
 from lecture_forge import providers
@@ -326,3 +326,34 @@ def test_a_lost_summary_in_the_continued_series_is_a_note_at_plan_time(project, 
         "can't be written.\n"
     )
     assert continues_of(root, "ch4") == "ch3"
+
+
+@pytest.mark.parametrize("command", ["plan", "run"])
+@pytest.mark.parametrize("part", [[], ["--range", "50-51"], ["--chapter", "1"]])
+def test_several_books_in_one_file_stop_before_any_call(project, command, part, capsys):
+    root, _, llm, tts = project
+    pdf = str(two_books(root / "b.pdf"))
+    assert main([command, pdf, "--series", "s", "--auto", *part]) == 1
+    err = capsys.readouterr().err
+    assert "error: b.pdf seems to hold 2 books: pages 1-50, 51-100 (" in err
+    assert "with --range, or pass --one-book if" in err
+    assert llm == [] and tts.calls == [] and not (root / "series/s/plan.yaml").exists()
+
+
+@pytest.mark.parametrize("command", ["plan", "run"])
+@pytest.mark.parametrize(
+    "part,noted",
+    [
+        (["--range", "1-4"], True),  # inside one book: no override needed
+        (["--one-book"], False),
+        (["--one-book", "--range", "1-60"], False),
+    ],
+)
+def test_a_range_in_one_book_or_the_override_plans(
+    project, command, part, noted, capsys
+):
+    root, _, llm, _ = project
+    pdf = str(two_books(root / "b.pdf"))
+    assert main([command, pdf, "--series", "s", *part]) == 0
+    assert len(llm) == 1 and (root / "series/s/plan.yaml").is_file()
+    assert ("note: b.pdf seems to hold 2 books" in capsys.readouterr().out) is noted
