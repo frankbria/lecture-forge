@@ -342,11 +342,12 @@ def _part_toc(toc: list[list], start: int, end: int) -> list[list]:
     page moves up a level: pymupdf's own select() would drop it."""
     kept, parents = [], []
     for level, title, page in toc:
-        if start <= page <= end:
-            while parents and parents[-1] >= level:
-                parents.pop()
-            parents.append(level)
-            kept.append([len(parents), title, page - start + 1])
+        while parents and parents[-1][0] >= level:
+            parents.pop()
+        inside = start <= page <= end
+        if inside:
+            kept.append([1 + sum(k for _, k in parents), title, page - start + 1])
+        parents.append((level, inside))
     return kept
 
 

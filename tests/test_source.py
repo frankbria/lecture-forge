@@ -508,6 +508,12 @@ def test_a_bookmark_whose_parent_is_in_another_part_moves_up(tmp_path):
     assert outline(second) == [(1, "B", 1), (2, "B.1", 2), (1, "C", 3), (1, "Index", 4)]
 
 
+def test_a_bookmark_that_moves_up_does_not_join_the_one_before_it(tmp_path):
+    toc = [[1, "Intro", 2], [1, "Part", 1], [2, "Chapter", 3], [3, "Section", 4]]
+    (part,) = split(open_source(toc_pdf(tmp_path / "b.pdf", 5, toc)), [(2, 4)])
+    assert outline(part) == [(1, "Intro", 1), (1, "Chapter", 2), (2, "Section", 3)]
+
+
 @pytest.mark.parametrize(
     "ranges,message",
     [
