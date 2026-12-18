@@ -1,12 +1,16 @@
 """Load source material. Locations are 1-based and inclusive: pages for PDFs, lines for text."""
 
 import re
+from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
 import pymupdf
+
+from lecture_forge.errors import advised
 
 TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
 HEADING = re.compile(
@@ -166,6 +170,127 @@ def scanned_note(src: Source, start: int = 1, end: int | None = None) -> str | N
         f"note: {len(scanned)} of {end - start + 1} pages are scans (page images). "
         "The LLM reads them as images; nothing is OCR'd."
     )
+
+
+BOOK_PAGES = 40  # fewer pages of a kind are covers, fold-outs or an insert, not a book
+
+
+@dataclass(frozen=True)
+class Book:
+    start: int
+    end: int
+    why: str  # what changes at its first page; "" for the first book
+
+
+def _size(page: pymupdf.Page) -> tuple[int, int]:
+    """In points, short side first: a landscape page is the same size as a portrait one."""
+    short, long = sorted((page.rect.width, page.rect.height))
+    return round(short), round(long)
+
+
+def _size_gap(a: tuple[int, int], b: tuple[int, int]) -> float:
+    return sum(abs(x - y) / max(x, y) for x, y in zip(a, b, strict=True))
+
+
+def _alike(sizes: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The sizes, with those within 2% of a commoner one replaced by it: the scanned pages
+    of one book are not cropped alike."""
+    common = {}
+    for size, _ in Counter(sizes).most_common():
+        common[size] = next(
+            (
+                c for c in common.values()
+                if all(abs(x - y) <= 0.02 * max(x, y) for x, y in zip(size, c, strict=True))
+            ),
+            size,
+        )  # fmt: skip
+    return [common[size] for size in sizes]
+
+
+def _cuts[K](pages: list[K], gap: Callable[[K, K], float]) -> list[tuple[int, K, K]]:
+    """(index, kind before, kind after) of each lasting change in the kind of page. Kinds
+    that take turns, or come back after an insert, belong to one book."""
+    where = defaultdict(list)
+    for i, kind in enumerate(pages):
+        where[kind].append(i)
+    spans = []
+    for kind, at in where.items():
+        if len(at) >= BOOK_PAGES:
+            # blank pages, or a cover like the other book
+            stray = 1 + len(at) // 50
+            spans.append((at[stray], at[-1 - stray], kind))
+    bodies = []
+    for span in sorted(spans, key=lambda s: s[:2]):
+        if bodies and span[0] <= bodies[-1][1]:
+            bodies[-1] = max(bodies[-1], span, key=lambda s: s[1])
+        else:
+            bodies.append(span)
+    cuts = []
+    for (_, last, a), (first, _, b) in pairwise(bodies):
+        # Covers sit between the two: cut where the pages on each side fit it best.
+        misfits = [
+            sum(gap(kind, a) for kind in pages[last + 1 : cut])
+            + sum(gap(kind, b) for kind in pages[cut : first + 1])
+            for cut in range(last + 1, first + 1)
+        ]
+        cuts.append((last + 1 + misfits.index(min(misfits)), a, b))
+    return cuts
+
+
+def books(src: Source) -> list[Book]:
+    """The books a file seems to hold, in order; one Book for an ordinary source. A guess
+    from a lasting change of page size, or between scans and typed pages: two books alike
+    in both look like one."""
+    if src.kind != "pdf":
+        return [Book(1, src.length, "")]
+    with pymupdf.open(src.path) as doc:
+        sizes, scans = zip(
+            *((_size(page), _is_scan(page)) for page in doc), strict=True
+        )
+    starts = {0: ""}
+    for cut, a, b in _cuts(_alike(sizes), _size_gap):
+        starts[cut] = (
+            f"the page size changes from {a[0]}x{a[1]} to {b[0]}x{b[1]} points"
+        )
+    for start, end in list(pairwise([*starts, src.length])):
+        for cut, _, scan in _cuts(list(scans[start:end]), lambda a, b: a != b):
+            starts[start + cut] = (
+                "scans follow typed pages" if scan else "typed pages follow scans"
+            )
+    ends = [*sorted(starts), src.length]
+    return [Book(s + 1, e, starts[s]) for s, e in pairwise(ends)]
+
+
+def _books_note(src: Source, found: list[Book]) -> str | None:
+    if len(found) == 1:
+        return None
+    ranges = ", ".join(f"{b.start}-{b.end}" for b in found)
+    whys = "; ".join(f"{b.why} at page {b.start}" for b in found[1:])
+    return f"{src.path.name} seems to hold {len(found)} books: pages {ranges} ({whys})"
+
+
+def books_note(src: Source) -> str | None:
+    """What to tell the user when the file seems to hold several books, else None."""
+    return _books_note(src, books(src))
+
+
+def check_one_book(
+    src: Source, start: int, end: int, *, chapter: bool = False
+) -> str | None:
+    """Refuse a part of a file that seems to hold several books, unless it is inside one of
+    them: then return the note on them. With `chapter`, the part came from the bookmarks,
+    which may all be another book's: that is refused wherever it is. For a front end to ask
+    before it spends a planning call, and to skip when the user says it is one book."""
+    found = books(src)
+    note = _books_note(src, found)
+    inside = any(b.start <= start and end <= b.end for b in found)
+    if note and (chapter or not inside):
+        raise advised(
+            ValueError(note),
+            "; use a page range inside one of them, or say that the file is one book",
+            "one_book",
+        )
+    return note
 
 
 def slice_pdf(src: Source, start: int, end: int, out: str | Path) -> Path:

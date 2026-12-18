@@ -2,7 +2,11 @@ import pymupdf
 import pytest
 
 from lecture_forge.source import (
+    Book,
+    books,
+    books_note,
     chapters,
+    check_one_book,
     extract_text,
     open_source,
     outline,
@@ -50,6 +54,36 @@ def toc_pdf(path, pages, toc):
     doc.set_toc(toc)
     doc.save(path)
     return path
+
+
+def paged_pdf(path, *runs, toc=()):
+    """A PDF of (count, size, kind) runs of pages: t has typed text, s is a scan, b is
+    blank."""
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 8, 8), False)
+    doc = pymupdf.open()
+    for count, (width, height), kind in runs:
+        for _ in range(count):
+            page = doc.new_page(width=width, height=height)
+            if kind == "t":
+                page.insert_text((72, 72), "a b c d e f g h i j k l")
+            if kind == "s":
+                page.insert_image(page.rect, pixmap=pix)
+    doc.set_toc(list(toc))
+    doc.save(path)
+    return path
+
+
+OCTAVO, LETTER, A4 = (548, 666), (612, 792), (595, 842)
+SIZES_CHANGE = "the page size changes from 548x666 to 612x792 points"
+
+
+def two_books(path):
+    """A scanned book, then a typed one whose bookmarks are the only ones. Each has covers:
+    the first book's of their own sizes, the second's images."""
+    return paged_pdf(
+        path, (1, (548, 766), "s"), (48, OCTAVO, "s"), (1, (548, 742), "s"),
+        (2, LETTER, "s"), (48, LETTER, "t"), toc=[[1, "One", 53], [1, "Two", 70]],
+    )  # fmt: skip
 
 
 BOOK_TOC = [[1, "Ch 1", 1], [2, "1.1", 2], [1, "Ch 2", 5], [1, "Index", 9]]
@@ -305,3 +339,109 @@ def test_sources_without_top_level_bookmarks_have_no_chapters(tmp_path, notes):
     assert chapters(open_source(toc_pdf(tmp_path / "plain.pdf", 3, []))) == []
     dangling = toc_pdf(tmp_path / "d.pdf", 3, [[1, "Nowhere", -1], [2, "Sec", 2]])
     assert chapters(open_source(dangling)) == []
+
+
+# --- several books in one file ----------------------------------------------------------
+
+
+def test_two_books_in_one_file_split_at_the_second_ones_cover(tmp_path):
+    src = open_source(two_books(tmp_path / "b.pdf"))
+    assert books(src) == [Book(1, 50, ""), Book(51, 100, SIZES_CHANGE)]
+    assert books_note(src) == (
+        f"b.pdf seems to hold 2 books: pages 1-50, 51-100 ({SIZES_CHANGE} at page 51)"
+    )
+
+
+@pytest.mark.parametrize(
+    "first,second,why",
+    [("s", "t", "typed pages follow scans"), ("t", "s", "scans follow typed pages")],
+)
+def test_books_of_one_page_size_are_told_by_scans(tmp_path, first, second, why):
+    # a blank page in the scanned book is no scan: it doesn't hide the change
+    runs = [(60, A4, first), (60, A4, second)]
+    blank = 0 if first == "s" else 1
+    count, size, kind = runs[blank]
+    runs[blank : blank + 1] = [(5, size, kind), (1, size, "b"), (count - 6, size, kind)]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    assert books(src) == [Book(1, 60, ""), Book(61, 120, why)]
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        [(45, OCTAVO, "t"), (45, LETTER, "s"), (45, LETTER, "t")],
+        [(45, OCTAVO, "s"), (45, OCTAVO, "t"), (45, LETTER, "t")],
+    ],
+)
+def test_three_books_told_by_size_and_by_scans(tmp_path, runs):
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    assert [(b.start, b.end) for b in books(src)] == [(1, 45), (46, 90), (91, 135)]
+
+
+def test_a_cover_goes_to_the_book_its_size_is_closer_to(tmp_path):
+    back, front = (550, 700), (640, 820)
+    runs = [(45, OCTAVO, "t"), (1, back, "t"), (1, front, "t"), (45, LETTER, "t")]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    assert books(src) == [Book(1, 46, ""), Book(47, 92, SIZES_CHANGE)]
+
+
+def test_pages_cropped_a_little_apart_count_together(tmp_path):
+    crops = [(1, (548 + i % 5, 666 - i % 7), "s") for i in range(60)]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *crops, (40, LETTER, "s")))
+    assert [(b.start, b.end) for b in books(src)] == [(1, 60), (61, 100)]
+
+
+@pytest.mark.parametrize("first,back", [(40, 1), (100, 3)])
+def test_back_pages_the_size_of_the_first_book_hide_nothing(tmp_path, first, back):
+    runs = [(first, OCTAVO, "t"), (40, LETTER, "t"), (back, OCTAVO, "t")]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    second = Book(first + 1, src.length, SIZES_CHANGE)
+    assert books(src) == [Book(1, first, ""), second]
+
+
+def test_an_insert_does_not_stand_for_the_book_around_it(tmp_path):
+    runs = [(50, OCTAVO, "t"), (45, A4, "t"), (50, OCTAVO, "t"), (50, LETTER, "t")]
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    assert books(src) == [Book(1, 145, ""), Book(146, 195, SIZES_CHANGE)]
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        [(1, (500, 700), "s"), (100, A4, "t"), (1, (510, 710), "s")],  # covers
+        [(50, A4, "t"), (3, (842, 595), "t"), (2, (842, 1191), "t"), (50, A4, "t")],
+        [(50, A4, "t"), (45, A4, "s"), (50, A4, "t")],  # a scanned insert
+        [(50, A4, "t"), (45, LETTER, "s"), (50, A4, "t")],  # of its own size
+        [(90, A4, "t"), (39, LETTER, "s")],  # too short to be a book
+        [(50, (548, 666), "s"), (50, (551, 664), "s")],  # scans cropped a little apart
+        [(40, (600, 800), "s"), (40, (609, 812), "s")],  # 1.5% each way
+        [(50, A4, "t"), (50, (842, 595), "t")],  # turned pages
+        [(30, A4, "b"), (80, A4, "t")],  # blank pages
+        [(5, A4, "t")],
+    ],
+)
+def test_one_book_is_not_taken_for_several(tmp_path, runs):
+    src = open_source(paged_pdf(tmp_path / "b.pdf", *runs))
+    assert books(src) == [Book(1, src.length, "")]
+    assert books_note(src) is None
+    assert check_one_book(src, 1, src.length, chapter=True) is None
+
+
+def test_a_text_source_is_one_book(notes):
+    src = open_source(notes)
+    assert books(src) == [Book(1, src.length, "")]
+
+
+@pytest.mark.parametrize("start,end", [(1, 100), (50, 51), (40, 60)])
+def test_a_part_over_two_books_is_refused(tmp_path, start, end):
+    src = open_source(two_books(tmp_path / "b.pdf"))
+    with pytest.raises(ValueError, match="2 books.*; use a page range inside one"):
+        check_one_book(src, start, end)
+
+
+@pytest.mark.parametrize("start,end", [(1, 50), (51, 100), (60, 69)])
+def test_a_part_inside_one_book_is_refused_only_as_a_chapter(tmp_path, start, end):
+    src = open_source(two_books(tmp_path / "b.pdf"))
+    assert check_one_book(src, start, end) == books_note(src)
+    with pytest.raises(ValueError, match="seems to hold 2 books"):
+        check_one_book(src, start, end, chapter=True)

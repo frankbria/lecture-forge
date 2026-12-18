@@ -23,7 +23,9 @@ from lecture_forge.progress import Progress
 from lecture_forge.providers import ProviderError, complete_switching
 from lecture_forge.source import (
     Source,
+    books_note,
     chapters,
+    check_one_book,
     open_source,
     outline,
     scanned_note,
@@ -51,6 +53,10 @@ ADVICE = {
     "say_continues": "; edit it to say so, or leave out --continues",
     "write_episode": " (lecture-forge write)",
     "rewrite_stale": "; rewrite it: lecture-forge write {series} --episode {episode}",
+    "one_book": (
+        "; plan pages inside one of them with --range, or pass --one-book if the file "
+        "really is one book"
+    ),
     "smaller_part": (
         ". Use a smaller page range: plan one chapter at a time with --range "
         "(lecture-forge outline lists the chapter pages), or split the episode in "
@@ -110,6 +116,8 @@ def cmd_outline(args: argparse.Namespace) -> None:
     src = open_source(args.source)
     unit = "pages" if src.kind == "pdf" else "lines"
     print(f"{src.path.name}: {src.length} {unit}")
+    if problem := books_note(src):
+        print(f"problem: {problem}")
     if note := scanned_note(src):
         print(note)
     entries = outline(src)
@@ -216,6 +224,10 @@ def cmd_plan(args: argparse.Namespace) -> None:
     guide = load_style_guide(settings.style_guide_path)
     src = open_source(args.source)
     start, end = _part(args, src)
+    if not args.one_book and (
+        note := check_one_book(src, start, end, chapter=args.chapter is not None)
+    ):
+        print(f"note: {note}")
     call = _provider_call(settings, args.auto)
 
     unit = "pages" if src.kind == "pdf" else "lines"
@@ -377,6 +389,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         cmd_plan(argparse.Namespace(
             source=args.source, series=args.series, range=args.range, force=False,
             auto=args.auto, continues=args.continues, chapter=args.chapter,
+            one_book=args.one_book,
         ))  # fmt: skip
         if not args.auto:  # the approval gate: review the plan, then run again
             print("Run the same command again to write and render, or pass --auto.")
@@ -412,6 +425,11 @@ def main(argv: list[str] | None = None) -> int:
         "--continues",
         metavar="SERIES",
         help="open by recapping the last episode of this series, e.g. ch3",
+    )
+    p.add_argument(
+        "--one-book",
+        action="store_true",
+        help="plan a PDF that looks like several books in one file as one book",
     )
     p.add_argument("--force", action="store_true", help="replace an existing plan.yaml")
     p.add_argument(
@@ -467,6 +485,11 @@ def main(argv: list[str] | None = None) -> int:
         "--continues",
         metavar="SERIES",
         help="open by recapping the last episode of this series, e.g. ch3",
+    )
+    p.add_argument(
+        "--one-book",
+        action="store_true",
+        help="plan a PDF that looks like several books in one file as one book",
     )
     p.add_argument(
         "--auto",
