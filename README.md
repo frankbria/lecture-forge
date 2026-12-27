@@ -138,7 +138,7 @@ can also add the line to a `plan.yaml` by hand.
 paragraph has changed. These are re-rendered and paid for again:
 - a paragraph you edit;
 - with models that speak each paragraph in continuity with the ones before it (all but those in
-  `render.NO_STITCHING`), every paragraph after an edited one;
+  `render.NO_STITCHING`, which holds the default `eleven_v3`), every paragraph after an edited one;
 - every paragraph, if you change the voice, the model or the output format;
 - a cached file that's no longer playable audio, which is named in the preview and replaced. New paragraphs are sent in as few requests as fit, then cut apart in the pauses between them. The
 paragraphs are joined in PCM, and each episode is encoded to MP3 once and tagged (album = series,
