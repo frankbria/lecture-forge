@@ -35,10 +35,10 @@ topology-notes.pdf: 15 pages
 | Step | Calls | Cost |
 |---|---|---|
 | `outline`, `split` | Nothing external | Free |
-| `outline --find-chapters` | The LLM, 2–3 calls | As for `plan` |
+| `outline --find-chapters` | The LLM, typically 2–3 calls (retries can add more) | As for `plan` |
 | `plan`, `write` | The LLM | **claude-code** (the default) runs `claude -p` on your Claude subscription. It removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from that process's environment, so it isn't billed to an API account. **anthropic** and **openai** are billed per use to your API key. The anthropic provider asks the API to re-run a refused request on a fallback model, which is billed too. |
 | `render` | ElevenLabs text-to-speech | **Spends ElevenLabs credits.** It shows an estimate and your remaining balance and asks first. `--yes` skips the question. Without a terminal and without `--yes`, it refuses. |
-| `run` | All of the above | `plan` and `write`, then `render`. Spending credits still needs `--yes`, even with `--auto`. |
+| `run` | All of the above | `plan` and `write`, then `render`, with the same question before spending. `--auto` skips only the plan-review stop. For unattended spending (no terminal), pass `--yes` too. |
 
 Failed LLM calls are retried with backoff. Once retries run out in an interactive terminal, it offers to switch
 to another provider that's ready on this machine. Switching from claude-code to anthropic or openai moves you
@@ -71,9 +71,9 @@ run `uv tool install --editable . --force` once.)
 
 1. In `.env`, set `ELEVENLABS_API_KEY` and `ELEVENLABS_VOICE_ID`, plus an LLM key if you aren't using
    Claude Code.
-2. **Set `LECTURE_FORGE_OUTPUT_DIR`.** The default, `/mnt/d/Dropbox/Lectures`, is a Dropbox folder as seen
-   from WSL on the author's machine. If the folder's parent doesn't exist, `render` stops with an error at
-   the cost preview, before spending anything.
+2. **Set `LECTURE_FORGE_OUTPUT_DIR` to your own folder.** The default is the author's own folder (see the
+   table below). If the folder's parent doesn't exist, `render` stops with an error at the cost preview,
+   before spending anything.
 3. Provide your style guide: copy it to `prompts/style-guide.md` (git-ignored) or set `STYLE_GUIDE_PATH`.
    It must follow the Part 1 (script) / Part 2 (critique) / Part 3 (input template) structure.
 
@@ -95,7 +95,7 @@ Real environment variables override `.env`.
 
 ```bash
 lecture-forge outline book.pdf                  # length + bookmarks/headings of a PDF/md/txt source
-lecture-forge outline scan.pdf --find-chapters  # a PDF without bookmarks: the LLM finds the chapters (2-3 calls)
+lecture-forge outline scan.pdf --find-chapters  # a PDF without bookmarks: the LLM finds the chapters (typically 2-3 calls)
 lecture-forge split merged.pdf                  # one PDF per book, when a file holds several
 lecture-forge plan book.pdf --series topology   # proposes series/topology/plan.yaml; review and edit it
 lecture-forge plan book.pdf --series ch3 --range 120-185   # plan one chapter of a full book
@@ -134,15 +134,20 @@ puzzle answer and the summary that the next episode builds on. Read the scripts 
 the last episode of series `ch3` and answers its closing puzzle, so that episode has to be written first. You
 can also add the line to a `plan.yaml` by hand.
 
-**Rendering.** `render` caches every paragraph's audio, so nothing is paid for twice and an edit pays only for
-the paragraphs it changes. A cached file that's no longer playable audio is named in the preview and
-replaced. New paragraphs are sent in as few requests as fit, then cut apart in the pauses between them. The
+**Rendering.** `render` caches every paragraph's audio and reuses it when nothing that affects that
+paragraph has changed. These are re-rendered and paid for again:
+- a paragraph you edit;
+- with models that speak each paragraph in continuity with the ones before it (all but those in
+  `render.NO_STITCHING`), every paragraph after an edited one;
+- every paragraph, if you change the voice, the model or the output format;
+- a cached file that's no longer playable audio, which is named in the preview and replaced. New paragraphs are sent in as few requests as fit, then cut apart in the pauses between them. The
 paragraphs are joined in PCM, and each episode is encoded to MP3 once and tagged (album = series,
 track = episode). The credit estimate is measured from your earlier renders of that model, and counted in
 characters until the first render.
 
 **Resuming.** `run` chains the three steps. Each step skips finished work, so after a failure or Ctrl-C the
-same command picks up where it stopped. Without `--auto` it stops after a new plan so you can edit it.
+same command picks up where it stopped. Without `--auto` it stops after a new plan so you can edit it. With
+`--auto` it goes straight on, and still asks before rendering unless you pass `--yes`.
 
 ## Contributing
 
