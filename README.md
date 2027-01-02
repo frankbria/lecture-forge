@@ -140,7 +140,12 @@ paragraph has changed. These are re-rendered and paid for again:
 - with models that speak each paragraph in continuity with the ones before it (all but those in
   `render.NO_STITCHING`, which holds the default `eleven_v3`), every paragraph after an edited one;
 - every paragraph, if you change the voice, the model or the output format;
-- a cached file that's no longer playable audio, which is named in the preview and replaced. New paragraphs are sent in as few requests as fit, then cut apart in the pauses between them. The
+- a cached file that's no longer playable audio, which is named in the preview and replaced.
+
+Each response from ElevenLabs is saved before it is cut, so a render that stops partway doesn't pay for it
+twice. If one can't be cut, the error names the file it is kept in; delete that file to pay for it again.
+
+New paragraphs are sent in as few requests as fit, then cut apart in the pauses between them. The
 paragraphs are joined in PCM, and each episode is encoded to MP3 once and tagged (album = series,
 track = episode). The credit estimate is measured from your earlier renders of that model, and counted in
 characters until the first render.
