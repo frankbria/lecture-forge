@@ -133,9 +133,8 @@ def outline(src: Source) -> list[tuple[int, str, int]]:
             fence = "" if "-->" in line else fence
             continue
         wide = line.expandtabs(4)
-        if (
-            s and len(wide) - len(wide.lstrip()) < item
-        ):  # its list item ends, so it does
+        # A fence opened on a list item's line ends with the item, closed or not.
+        if s and len(wide) - len(wide.lstrip()) < item:
             fence, item = "", 0
         # A fence closes only on the same character, at least as long, nothing after.
         if fence:
