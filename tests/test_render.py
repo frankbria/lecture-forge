@@ -1234,22 +1234,28 @@ def test_a_bad_cached_piece_is_named_priced_and_replaced(series, tmp_path, how, 
 
 # A response's audio comes whole in its JSON, so none is ever "cut in half".
 @pytest.mark.parametrize("how", [d for d in DAMAGE if d != "cut in half"])
-def test_a_response_that_is_not_audio_is_never_cached(series, tmp_path, beep, how):
+def test_a_response_that_is_not_audio_is_kept_apart_and_never_cached(
+    series, tmp_path, beep, how
+):
     class BadSecond(FakeTTS):
         def __call__(self, text, previous_ids):
             audio, alignment, rid = super().__call__(text, previous_ids)
             bad = audio if len(self.calls) == 1 else _damaged(beep, how)
             return bad, alignment, rid
 
-    (first, good), (second, _) = _pieces(series, tmp_path)
+    (first, good), (second, bad) = _pieces(series, tmp_path)
     with pytest.raises(RenderError, match="episode 1: .* piece 2 of 2 isn't playable"):
         run(series, tmp_path, BadSecond(), balance=readings(10000, 9560)[1])
-    kept = sorted(p.name for p in good.parent.iterdir())
-    assert kept == [good.name, good.with_suffix(".json").name]  # no trace of piece 2
+    response = bad.with_suffix(".response.json")
+    assert set(good.parent.iterdir()) == {good, good.with_suffix(".json"), response}
     assert not list((tmp_path / "Lectures").rglob("*.mp3"))
     sent = len(first) + len(second)  # the bad piece was sent too: it counts as paid
     assert r.credit_rate(series, "eleven_v3") == pytest.approx(440 / sent)
     retry = FakeTTS()
+    with pytest.raises(RenderError, match="isn't playable"):
+        run(series, tmp_path, retry)
+    assert retry.calls == []  # not paid for again, until the owner deletes the file
+    response.unlink()
     result = run(series, tmp_path, retry)
     assert [t for t, _ in retry.calls] == [second] and result.reused == 1
 
@@ -1997,7 +2003,7 @@ def test_a_sidecar_with_impossible_pauses_is_not_a_cached_paragraph(tmp_path, ba
     assert r._sidecar(flac) == meta
 
 
-def test_a_response_without_timings_is_never_cached(series, tmp_path):
+def test_a_response_without_timings_is_kept_apart_and_never_cached(series, tmp_path):
     class NoTimings(FakeTTS):
         def __call__(self, text, previous_ids):
             audio, _, rid = super().__call__(text, previous_ids)
@@ -2005,7 +2011,8 @@ def test_a_response_without_timings_is_never_cached(series, tmp_path):
 
     with pytest.raises(RenderError, match="piece 1 of 2 isn't playable audio, or its timings don't match"):  # fmt: skip
         run(series, tmp_path, NoTimings())
-    assert not list((episode_dir(series, 1) / "audio").iterdir())
+    flac = _pieces(series, tmp_path)[0][1]
+    assert list(flac.parent.iterdir()) == [flac.with_suffix(".response.json")]
 
 
 def test_the_adapter_asks_for_the_configured_format_with_timestamps():
@@ -2038,3 +2045,105 @@ def test_a_resumed_stitched_render_continues_from_the_cached_paragraphs_request(
     # Its 12 paragraphs came from one request: its id once, not twelve times.
     assert tts.calls[0][1] == ["req-1"] and len(tts.calls) == 2
     assert result.reused == 12
+
+
+# --- a paid response kept until it is stored (#113) -------------------------------------------
+
+
+def _price(series, tmp_path, model="eleven_v3"):
+    plan = load_plan(series / "plan.yaml")
+    return r.cost(plan, plan["episodes"][0], series, settings(tmp_path, model))
+
+
+def _responses(series):
+    return list((episode_dir(series, 1) / "audio").glob("*.response.json"))
+
+
+def test_a_response_that_could_not_be_cut_is_reused_for_free(
+    series, tmp_path, monkeypatch
+):
+    """As when a fixed version of the app can cut what an older one couldn't."""
+    _, second = (t for t, _ in _pieces(series, tmp_path))
+    with monkeypatch.context() as m:
+        m.setattr(r, "_split", lambda *a: None)
+        with pytest.raises(RenderError) as e:
+            run(series, tmp_path, FakeTTS())
+        (response,) = _responses(series)
+        assert str(response) in str(e.value)  # named, so it can be found or deleted
+        assert _price(series, tmp_path) == len(second)  # the preview counts it as paid
+        again = FakeTTS()
+        with pytest.raises(RenderError) as e:
+            run(series, tmp_path, again)
+        assert again.calls == [] and str(response) in str(e.value)
+    tts, events = FakeTTS(), []
+    result = run(series, tmp_path, tts, on_progress=events.append)
+    assert [t for t, _ in tts.calls] == [second]
+    assert (result.billed, result.reused) == (len(second), 1)
+    assert [e.note for e in events if e.stage == "piece"] == ["reused", "synthesizing"]
+    assert _responses(series) == []  # deleted once its paragraphs are stored
+    assert probe(result.path)[0] == pytest.approx(2 * TONE + 4 * r.PAUSE, abs=0.08)
+
+
+def test_a_response_stored_in_part_gives_the_rest_for_free_even_after_an_edit(
+    series, tmp_path
+):
+    script, paras = long_script(series, 6)  # one request
+    flacs = [f for _, f in _pieces(series, tmp_path)]
+    flacs[2].with_suffix(".part").mkdir(parents=True)  # the third can't be written
+    with pytest.raises(RenderError, match="ffmpeg failed"):
+        run(series, tmp_path, FakeTTS())
+    assert [f.exists() for f in flacs] == [True, True] + [False] * 4
+    flacs[2].with_suffix(".part").rmdir()
+    assert _price(series, tmp_path) == 0
+    edited = paras[3] + " Edited."  # between paragraphs still waiting in the response
+    script.write_text("\n\n".join([*paras[:3], edited, *paras[4:]]), encoding="utf-8")
+    assert _price(series, tmp_path) == len(edited)
+    tts = FakeTTS()
+    result = run(series, tmp_path, tts)
+    assert [t for t, _ in tts.calls] == [edited] and result.billed == len(edited)
+    assert _responses(series) == []
+    now = [r._sidecar(f) for _, f in _pieces(series, tmp_path)]
+    # the last paragraph gets the episode's end, those inside keep their measured pauses
+    assert now[-1]["tail"] == r.PAUSE
+    assert now[4]["tail"] == pytest.approx(GAP / 2, abs=0.011)
+
+
+def test_a_rendered_episode_leaves_no_saved_response(series, tmp_path):
+    long_script(series)
+    run(series, tmp_path, FakeTTS())
+    assert _responses(series) == []
+
+
+@pytest.mark.parametrize(
+    "torn", [b"{", b"[]", b"\xff", b'{"audio": "", "paragraphs": []}']
+)
+def test_an_unreadable_saved_response_is_priced_and_paid_for_again(series, tmp_path, torn):  # fmt: skip
+    (first, flac), (second, _) = _pieces(series, tmp_path)
+    flac.parent.mkdir(exist_ok=True)
+    flac.with_suffix(".response.json").write_bytes(torn)
+    assert _price(series, tmp_path) == len(first) + len(second)
+    assert run(series, tmp_path, FakeTTS()).billed == len(first) + len(second)
+    assert _responses(series) == []
+
+
+@pytest.mark.parametrize("age,stitched", [(0, ["req-1"]), (r.ID_TTL_S + 60, [])])
+def test_a_saved_response_is_stitched_to_only_while_its_id_is_valid(
+    series, tmp_path, monkeypatch, age, stitched
+):
+    model = "eleven_multilingual_v2"
+    _three_pieces(series)
+    with monkeypatch.context() as m:
+        m.setattr(r, "_split", lambda *a: None)
+        with pytest.raises(RenderError):
+            run(series, tmp_path, FakeTTS(), model=model)
+    (response,) = _responses(series)
+    then = response.stat().st_mtime - age
+    os.utime(response, (then, then))
+    tts = FakeTTS(fail_at=1)
+    with pytest.raises(RenderError, match="outage"):
+        run(series, tmp_path, tts, model=model)
+    assert tts.calls[0][1] == stitched
+    # its paragraphs' files are new now, whatever the id's age: no later run may use it
+    audio = episode_dir(series, 1) / "audio"
+    ids = [json.loads(p.read_text())["request_id"] for p in audio.glob("*.json")]
+    assert sorted(set(ids)) == ["", "req-1"] and ids.count("") == 12

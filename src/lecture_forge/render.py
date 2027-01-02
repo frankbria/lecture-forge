@@ -377,10 +377,17 @@ def credit_rate(series_dir: Path, model: str) -> float | None:
 @dataclass(frozen=True)
 class _Part:
     """Consecutive paragraphs of an episode, in order: one cached file (a paragraph's
-    FLAC, or an older piece's MP3) or, with no file yet, one request to ElevenLabs."""
+    FLAC, or an older piece's MP3) or, with no file yet, audio still to be cut: a saved
+    response (`_keep`), or with none of those either, one request to ElevenLabs."""
 
     units: range  # the paragraphs' numbers, from 0
     file: Path | None
+    saved: Path | None = None
+
+    @property
+    def paid(self) -> bool:
+        """Whether rendering it sends nothing to ElevenLabs."""
+        return self.file is not None or self.saved is not None
 
 
 def _layout(settings: Settings, script: str, audio: Path, n: int, on_progress: OnProgress):  # fmt: skip
@@ -388,14 +395,16 @@ def _layout(settings: Settings, script: str, audio: Path, n: int, on_progress: O
 
     An older piece still cached and playable is used as it is, so an episode rendered
     before paragraphs were cached pays nothing to rebuild. Else each paragraph is its
-    FLAC, or waits for a request: consecutive waiting ones share requests of up to the
-    model's limit, and a repeat of one waiting earlier waits for that one's audio."""
+    FLAC, or is in a response paid for earlier and not cut yet, or waits for a request:
+    consecutive waiting ones share requests of up to the model's limit, and a repeat of
+    one waiting earlier waits for that one's audio."""
     limit = char_limit(settings.model_id)
     units = _keyed(settings, paragraphs(script, limit), settings.output_format)
     texts = [t for t, _ in units]
     parts: list[_Part] = []
     bad: list[range] = []
     asked: set[str] = set()
+    saved = _saved(audio)
 
     def ok(path: Path, span: range) -> bool:
         check = Progress("check", span.start + 1, len(units), episode=n)
@@ -420,11 +429,12 @@ def _layout(settings: Settings, script: str, audio: Path, n: int, on_progress: O
                 parts.append(_Part(one, flac))
                 continue
             asked.add(units[k][1])
-            last = parts[-1] if parts else None
-            if last and last.file is None and len("\n\n".join(texts[last.units.start : k + 1])) <= limit:  # fmt: skip
-                parts[-1] = _Part(range(last.units.start, k + 1), None)
+            last, kept = parts[-1] if parts else None, saved.get(units[k][1])
+            joins = last and last.file is None and last.saved == kept
+            if joins and (kept or len("\n\n".join(texts[last.units.start : k + 1])) <= limit):  # fmt: skip
+                parts[-1] = _Part(range(last.units.start, k + 1), None, kept)
             else:
-                parts.append(_Part(one, None))
+                parts.append(_Part(one, None, kept))
         i = j
     return units, parts, bad
 
@@ -438,7 +448,7 @@ def cost(
     *, force: bool = False, on_progress: OnProgress = ignore,
 ) -> int:  # fmt: skip
     """Characters this episode would send to ElevenLabs now: 0 if it is already rendered
-    (and not forced), else only the paragraphs not yet cached. Each cached file it has to
+    (and not forced), else only the paragraphs not yet paid for. Each cached file it has to
     decode is reported first, as a "check" event."""
     # None: a preview rebuilds nothing, and render_episode says so when it does.
     script, _, _, _, up_to_date = _target(plan, ep, series_dir, settings, on_progress=None)  # fmt: skip
@@ -447,13 +457,13 @@ def cost(
     audio, n = episode_dir(series_dir, ep["n"]) / "audio", ep["n"]
     units, parts, bad = _layout(settings, script, audio, n, on_progress)
     texts = [t for t, _ in units]
-    asked = {k for p in parts if p.file is None for k in p.units}
+    asked = {k for p in parts if not p.paid for k in p.units}
     for span in bad:  # said here, before the yes: render_episode replaces them
         chars = sum(len(texts[k]) for k in span if k in asked)
         which = f"paragraph {span.start + 1}" if len(span) == 1 else f"paragraphs {span.start + 1}-{span.stop}"  # fmt: skip
         if chars:
             tell(on_progress, f"episode {n}: cached audio of {which} of {len(units)} isn't playable; rendering pays for it again ({chars:,} characters)", n)  # fmt: skip
-    return sum(len(_request(texts, p)) for p in parts if p.file is None)
+    return sum(len(_request(texts, p)) for p in parts if not p.paid)
 
 
 def require_ffmpeg() -> None:
@@ -609,6 +619,35 @@ def _request_id(file: Path) -> str:
         return text.strip() if file.suffix == ".mp3" else json.loads(text)["request_id"]
     except (OSError, ValueError, KeyError, TypeError):
         return ""
+
+
+def _keep(
+    audio: Path, paragraphs: dict[str, str], sound: bytes, alignment: dict, request_id: str
+) -> Path:  # fmt: skip
+    """Save what ElevenLabs sent for these paragraphs (text by cache key, in order) before
+    anything can go wrong with it: it is paid for, and a retry takes it from here."""
+    path = audio / f"{next(iter(paragraphs))}.response.json"
+    save(path, json.dumps({"request_id": request_id, "paragraphs": paragraphs, "alignment": alignment,
+                           "audio": base64.b64encode(sound).decode()}))  # fmt: skip
+    return path
+
+
+def _response(path: Path) -> dict | None:
+    """A saved response, its audio as bytes; None if the file is unreadable."""
+    try:
+        r = json.loads(path.read_text(encoding="utf-8"))
+        r["audio"] = base64.b64decode(r["audio"], validate=True)
+        kinds = {"paragraphs": dict, "alignment": dict, "request_id": str}
+        return r if all(isinstance(r[k], t) for k, t in kinds.items()) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _saved(audio: Path) -> dict[str, Path]:
+    """The saved response each paragraph (by cache key) can still be cut from: none, but
+    after a render that stopped between paying for one and storing all of it."""
+    found = {path: _response(path) for path in sorted(audio.glob("*.response.json"))}
+    return {key: path for path, r in found.items() if r for key in r["paragraphs"]}
 
 
 def _decode(audio: bytes, fmt: str) -> array | None:
@@ -813,36 +852,46 @@ def render_episode(
     flac = [audio_dir / f"{key}.flac" for _, key in units]
     try:
         for k, part in enumerate(parts, 1):
-            note = "reused" if part.file else "synthesizing"
+            note = "reused" if part.paid else "synthesizing"
             on_progress(Progress("piece", k, len(parts), note, episode=n))
+            reused += part.paid
             if part.file:
-                reused += 1
                 files.append(part.file)
                 ids.append(_request_id(part.file) if stitch else "")
                 continue
-            if balance and not billed:  # just before the first request paid for
-                before = balance()
-            # the 3 most recent requests before this one; "" (expired) is skipped
-            context = list(dict.fromkeys(i for i in reversed(ids) if i))[:MAX_PREVIOUS][::-1]  # fmt: skip
-            text = _request(texts, part)
-            audio, alignment, request_id = tts(text, context if stitch else [])
-            billed += len(text)  # paid for, even if caching it fails below
-            first, stop = part.units.start, part.units.stop
+            first, stop, path = part.units.start, part.units.stop, part.saved
+            if path is None:
+                if balance and not billed:  # just before the first request paid for
+                    before = balance()
+                # the 3 most recent requests before this one; "" (expired) is skipped
+                context = list(dict.fromkeys(i for i in reversed(ids) if i))[:MAX_PREVIOUS][::-1]  # fmt: skip
+                text = _request(texts, part)
+                sent = tts(text, context if stitch else [])
+                billed += len(text)  # paid for, even if saving it fails below
+                path = _keep(audio_dir, {units[i][1]: texts[i] for i in part.units}, *sent)  # fmt: skip
+            response = _response(path)
             lead = _pause(flac[first - 1], "tail") if first else PAUSE
             tail = _pause(flac[stop], "lead") if stop < len(units) else PAUSE
-            pcm = _decode(audio, settings.output_format)
-            cut = pcm and _split(pcm, alignment, texts[first:stop], lead, tail)
+            pcm = response and _decode(response["audio"], settings.output_format)
+            cut = pcm and _split(pcm, response["alignment"], list(response["paragraphs"].values()), lead, tail)  # fmt: skip
             if not cut:  # e.g. an error page, or no timings: never cached
                 raise RenderError(
                     f"episode {n}: what ElevenLabs sent for piece {k} of {len(parts)} "
-                    "isn't playable audio, or its timings don't match its text. It "
-                    "wasn't cached, so "
-                    "rendering again pays for that piece again"
+                    "isn't playable audio, or its timings don't match its text. It is "
+                    f"kept in {path}: rendering again tries that file again and pays "
+                    "nothing for it. To pay for the piece again instead, delete the file"
                 )
-            for i, (samples, lead_s, tail_s) in zip(part.units, cut):
-                _store(flac[i], samples, lead_s, tail_s, request_id)
+            # A later resume stitches to this request only if it was made in this run: the
+            # cache dates a request by its paragraph's file, which is new either way.
+            request_id = "" if part.saved else response["request_id"]
+            by_key = dict(zip(response["paragraphs"], cut))
+            for i in part.units:
+                _store(flac[i], *by_key[units[i][1]], request_id)
                 files.append(flac[i])
-            ids.append(request_id)
+            ids.append(_request_id(path) if stitch else "")
+            # An edit can leave it in two parts, with new text between them.
+            if all(p.saved != path for p in parts[k:]):
+                path.unlink()
     finally:  # also after a failed request or Ctrl-C: the requests before it were paid for
         after = balance() if balance and billed else None
         # Counts can lag, or be topped up mid-render: only a drop is a cost.
