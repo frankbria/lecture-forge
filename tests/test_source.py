@@ -298,6 +298,65 @@ def test_an_underline_indented_four_spaces_continues_the_paragraph(tmp_path):
     assert md_outline(tmp_path, "Para\n    ===\nPara\n    ---\n") == []
 
 
+def test_a_fence_opened_on_a_list_item_line_hides_no_heading_after_it(tmp_path):
+    text = (
+        "- ```bash\n  # a comment\n  ```\n# Groups\n1. * ~~~\n     # no\n     ~~~\n"
+        "# Rings\n- ```inline``` code\n# Fields\n```also inline```\n# Ideals\n"
+    )
+    assert md_outline(tmp_path, text) == [
+        (1, "Groups", 4),
+        (1, "Rings", 8),
+        (1, "Fields", 10),
+        (1, "Ideals", 12),
+    ]
+
+
+def test_a_fence_in_a_list_item_ends_with_the_item(tmp_path):
+    text = (
+        "- ```python\n  print(1)\n\n  # no\n- Another item\n\n  Cosets\n# Groups\n"
+        "1.\t~~~\n\t# no\n# Rings\n"
+    )
+    assert md_outline(tmp_path, text) == [(1, "Groups", 8), (1, "Rings", 11)]
+
+
+def test_a_heading_in_an_html_comment_is_left_out(tmp_path):
+    text = (
+        "# Groups\n<!--\n## Cut for now\n\nOld\n---\n-->\n## Cosets\n"
+        "<!-- one line -->\n## Orders\nprose <!-- not\n## Lagrange\n"
+        "```\n<!--\n```\n## Rings\n"
+    )
+    assert md_outline(tmp_path, text) == [
+        (1, "Groups", 1),
+        (2, "Cosets", 8),
+        (2, "Orders", 10),
+        (2, "Lagrange", 12),
+        (2, "Rings", 16),
+    ]
+    # never closed, but it ends with its list item
+    assert md_outline(tmp_path, "- item\n  <!--\n  note\n\n# Groups\n") == [
+        (1, "Groups", 5)
+    ]
+
+
+def test_a_separator_under_a_paragraph_of_plain_text_is_no_heading(tmp_path):
+    text = (
+        "1. a list item\nthat ends here.\n-----\n"
+        "A paragraph that wraps\nover three\nlines.\n------\n"
+        "Groups\n======\nCosets\n------\n\nRings\n=====\n"
+        "=====\nFields\n=====\n"
+    )
+    p = tmp_path / "book.txt"
+    p.write_text(text, encoding="utf-8")
+    assert outline(open_source(p)) == [
+        (1, "Groups", 8),
+        (2, "Cosets", 10),
+        (1, "Rings", 13),
+        (1, "Fields", 16),
+    ]
+    # in Markdown the same underline does make a heading, of the paragraph's last line
+    assert (2, "lines.", 6) in md_outline(tmp_path, text)
+
+
 def test_scanned_pages_are_page_images_with_at_most_a_stamped_number(tmp_path):
     src = open_source(scanned_pdf(tmp_path / "scan.pdf", "tsbsfno"))
     # blank, figure and OCR'd pages are no scans; one with a stamped page number is

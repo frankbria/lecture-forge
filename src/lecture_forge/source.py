@@ -17,7 +17,11 @@ TEXT_SUFFIXES = {".md", ".markdown", ".txt"}
 HEADING = re.compile(
     r"^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$"
 )  # closing #s need a space before them
-FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+# May open on a list item's own line; ```x``` on one line is inline code, not a fence.
+FENCE = re.compile(r"^\s*((?:(?:[-+*]|\d+[.)])\s+)*)(`{3,}(?!.*`)|~{3,})")
+# Opens an HTML comment, up to the line with -->. An indented one may be in a list item,
+# which would end it too, so it isn't skipped.
+COMMENT = re.compile(r"<!--")
 SETEXT = re.compile(r"^ {0,3}(=+|-+)\s*$")  # underlines the text line above it
 # Lines a rule below can't make a heading: list items, quotes, tables, HTML, indented.
 NOT_TEXT = re.compile(r"\s|[>|<]|[-+*]\s|\d+[.)]\s")
@@ -117,16 +121,32 @@ def outline(src: Source) -> list[tuple[int, str, int]]:
         )
         end = next(stops, 0)
         start = end + 1 if end and lines[end].strip() else 0
+    # In plain text a row of dashes under a paragraph is a separator: only a line on its
+    # own can be a title there.
+    plain = src.path.suffix.lower() == ".txt"
     # text: (line, title) of the line an underline below it would make a heading
-    entries, fence, text = [], "", None
+    # fence: what opened the code block or comment this line is in; para: the line above
+    # is in a paragraph; item: how far in a list item's text starts, if the fence opened
+    # on the item's own line
+    entries, fence, text, para, item = [], "", None, False, 0
     for n, line in enumerate(lines[start:], start + 1):
-        s = line.strip()
+        s, above, para = line.strip(), para, False
+        if fence == "<!--":
+            fence = "" if "-->" in line else fence
+            continue
+        wide = line.expandtabs(4)
+        # A fence opened on a list item's line ends with the item, closed or not.
+        if s and len(wide) - len(wide.lstrip()) < item:
+            fence, item = "", 0
         # A fence closes only on the same character, at least as long, nothing after.
         if fence:
             fence = "" if s.startswith(fence) and set(s) == {fence[0]} else fence
             continue
         if m := FENCE.match(line):
-            fence, text = m[1], None
+            fence, text = m[2], None
+            item = len(line[: m.start(2)].expandtabs(4)) if m[1] else 0
+        elif COMMENT.match(line):
+            fence, text = "" if "-->" in line else "<!--", None
         elif m := HEADING.match(line):
             entries.append((len(m[1]), m[2], n))
             text = None
@@ -134,14 +154,9 @@ def outline(src: Source) -> list[tuple[int, str, int]]:
             entries.append((1 if u[1][0] == "=" else 2, text[1], text[0]))
             text = None
         else:  # blank lines and rules are no heading text
-            text = (
-                None
-                if not s
-                or NOT_TEXT.match(line)
-                or RULE.match(line)
-                or SETEXT.match(line)
-                else (n, s)
-            )
+            para = bool(s) and not RULE.match(line) and not SETEXT.match(line)
+            title = para and not NOT_TEXT.match(line) and not (plain and above)
+            text = (n, s) if title else None
     return entries
 
 
