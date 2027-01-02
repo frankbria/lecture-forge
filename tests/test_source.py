@@ -311,6 +311,14 @@ def test_a_fence_opened_on_a_list_item_line_hides_no_heading_after_it(tmp_path):
     ]
 
 
+def test_a_fence_in_a_list_item_ends_with_the_item(tmp_path):
+    text = (
+        "- ```python\n  print(1)\n\n  # no\n- Another item\n\n  Cosets\n# Groups\n"
+        "1.\t~~~\n\t# no\n# Rings\n"
+    )
+    assert md_outline(tmp_path, text) == [(1, "Groups", 8), (1, "Rings", 11)]
+
+
 def test_a_heading_in_an_html_comment_is_left_out(tmp_path):
     text = (
         "# Groups\n<!--\n## Cut for now\n\nOld\n---\n-->\n## Cosets\n"
