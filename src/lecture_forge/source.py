@@ -19,7 +19,9 @@ HEADING = re.compile(
 )  # closing #s need a space before them
 # May open on a list item's own line; ```x``` on one line is inline code, not a fence.
 FENCE = re.compile(r"^\s*((?:(?:[-+*]|\d+[.)])\s+)*)(`{3,}(?!.*`)|~{3,})")
-COMMENT = re.compile(r" {0,3}<!--")  # opens an HTML comment, up to the line with -->
+# Opens an HTML comment, up to the line with -->. An indented one may be in a list item,
+# which would end it too, so it isn't skipped.
+COMMENT = re.compile(r"<!--")
 SETEXT = re.compile(r"^ {0,3}(=+|-+)\s*$")  # underlines the text line above it
 # Lines a rule below can't make a heading: list items, quotes, tables, HTML, indented.
 NOT_TEXT = re.compile(r"\s|[>|<]|[-+*]\s|\d+[.)]\s")

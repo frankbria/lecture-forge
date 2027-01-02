@@ -332,6 +332,10 @@ def test_a_heading_in_an_html_comment_is_left_out(tmp_path):
         (2, "Lagrange", 12),
         (2, "Rings", 16),
     ]
+    # never closed, but it ends with its list item
+    assert md_outline(tmp_path, "- item\n  <!--\n  note\n\n# Groups\n") == [
+        (1, "Groups", 5)
+    ]
 
 
 def test_a_separator_under_a_paragraph_of_plain_text_is_no_heading(tmp_path):
